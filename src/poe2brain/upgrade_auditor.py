@@ -1243,7 +1243,9 @@ def _load_source_into_scratch(
     if _XML_XXE_RE.search(raw_str):
         raise ValueError("XML DOCTYPE/ENTITY declarations are rejected for security.")
 
-    if low.startswith(("http://", "https://")):
+    from poe2brain.pob.cn import wegame_share_code
+
+    if low.startswith(("http://", "https://")) or wegame_share_code(raw_str):
         if not allow_remote_urls:
             raise ValueError(
                 "Direct URLs are disabled on this endpoint; "

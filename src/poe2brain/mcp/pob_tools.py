@@ -624,14 +624,21 @@ def execute_pob_import_character(
 
     is_cn_url = bool(
         character_name
-        and "://" in character_name
-        and any(h in character_name.lower() for h in ("wegame.com.cn", "poe2db.tw/cn/qq_build"))
+        and (
+            wegame_share_code(character_name)
+            or (
+                "://" in character_name
+                and any(
+                    h in character_name.lower() for h in ("wegame.com.cn", "poe2db.tw/cn/qq_build")
+                )
+            )
+        )
     )
     if get_game_realm() == GameRealm.CN or is_cn_url:
         if list_only or not character_name:
             return {"realm": "cn", "instructions": CN_IMPORT_HELP}
         source = character_name.strip()
-        if "://" in source or source.lower().startswith("wegame.com.cn"):
+        if "://" in source or source.lower().startswith(("wegame.com.cn", "www.wegame.com.cn")):
             if not (wegame_share_code(source) or cn_export_name(source)):
                 raise ValueError(CN_IMPORT_HELP)
         else:

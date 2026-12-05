@@ -185,6 +185,12 @@ _POBBIN_URL_RE = re.compile(
 )
 
 
+def _is_wegame_share_url(raw: str) -> bool:
+    from poe2brain.pob.cn import wegame_share_code
+
+    return bool(wegame_share_code(raw))
+
+
 def _format_gem_paste_line(raw_gem: str) -> str:
     trimmed = raw_gem.strip()
     if not trimmed:
@@ -378,7 +384,9 @@ class BuildService:
                 raise ValueError("Build source cannot be empty")
             if _POBBIN_URL_RE.match(raw_str):
                 text = self._fetch_pobbin_code(raw_str)
-            elif raw_str.lower().startswith(("https://", "http://")):
+            elif raw_str.lower().startswith(("https://", "http://")) or _is_wegame_share_url(
+                raw_str
+            ):
                 text, char_name = self._fetch_remote_poe2_build_xml(raw_str)
                 inferred_name = inferred_name or char_name
             elif (p := build_input_file(raw_str)) is not None:

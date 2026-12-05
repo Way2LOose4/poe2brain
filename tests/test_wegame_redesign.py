@@ -141,3 +141,49 @@ def test_wegame_uses_passive_tree_metadata_sqlite_dds_and_jewel_radii() -> None:
     assert "Radius: Small" in xml_str
     assert "Undying Hate" in xml_str
     assert "Radius: Very Large" in xml_str
+
+
+def test_wegame_timeless_jewel_all_leaders_translated() -> None:
+    from poe2brain.i18n.modifiers import canonical_item_modifier
+
+    abyssal_cases = [
+        ("特克罗", "Tecrod", 460),
+        ("特克罗德", "Tecrod", 460),
+        ("阿曼娜姆", "Amanamu", 1234),
+        ("库勒马克", "Kulemak", 2500),
+        ("古加尔", "Kurgal", 3100),
+        ("乌拉曼", "Ulaman", 7777),
+    ]
+    for zh_leader, en_leader, seed in abyssal_cases:
+        raw = (
+            f"赞颂以{zh_leader}之名亵渎的 {seed} 个灵魂\n"
+            "范围内的天赋被深渊抑制\n"
+            "[UnstableDesecration|渎灵会使物品不稳定。]"
+        )
+        translated = canonical_item_modifier(raw)
+        assert f"Glorifying the defilement of {seed} souls in tribute to {en_leader}" in translated
+        assert "Passives in radius are Conquered by the Abyssals" in translated
+
+    kalguur_cases = [
+        ("欧罗什", "Olroth", 1200),
+        ("沃拉娜", "Vorana", 3400),
+        ("梅德维德", "Medved", 5600),
+    ]
+    for zh_leader, en_leader, seed in kalguur_cases:
+        raw = f"纪念 {seed} 件{zh_leader}世系值得传唱的事迹\n范围内的天赋被卡古兰抑制"
+        translated = canonical_item_modifier(raw)
+        assert (
+            f"Remembrancing {seed} songworthy deeds by the line of {en_leader}" in translated
+        )
+        assert "Passives in radius are Conquered by the Kalguur" in translated
+
+
+def test_schemeless_wegame_share_url_recognized() -> None:
+    from poe2brain.pob.service import _is_wegame_share_url
+
+    token = "t_xXyol18pK_ueUcIoRqzWrj3S4Y-70WF"
+    assert _is_wegame_share_url(f"https://www.wegame.com.cn/helper/poe2/#/share/{token}")
+    assert _is_wegame_share_url(f"www.wegame.com.cn/helper/poe2/#/share/{token}")
+    assert _is_wegame_share_url(f"wegame.com.cn/helper/poe2/#/share/{token}")
+    assert not _is_wegame_share_url("https://pobb.in/somepaste")
+

@@ -39,6 +39,26 @@ _ZH_DMG_TYPES: dict[str, str] = {
     "混沌": "Chaos",
 }
 
+_ZH_ABYSSAL_LEADERS: dict[str, str] = {
+    "阿曼娜姆": "Amanamu",
+    "埃曼纳姆": "Amanamu",
+    "库勒马克": "Kulemak",
+    "库勒玛克": "Kulemak",
+    "古加尔": "Kurgal",
+    "库加尔": "Kurgal",
+    "库尔加尔": "Kurgal",
+    "特克罗": "Tecrod",
+    "特克罗德": "Tecrod",
+    "乌拉曼": "Ulaman",
+}
+
+_ZH_KALGUUR_LEADERS: dict[str, str] = {
+    "欧罗什": "Olroth",
+    "沃拉娜": "Vorana",
+    "梅德维德": "Medved",
+    "梅德韦德": "Medved",
+}
+
 # Only CN client phrasings absent from official `zh_item_modifiers` templates.
 _CN_CLIENT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     (re.compile(r"^具有 (\d+) 个咒符位$"), lambda m: f"Has {m[1]} Charm Slot"),
@@ -81,20 +101,25 @@ _CN_CLIENT_MOD_PATTERNS: tuple[tuple[re.Pattern[str], Any], ...] = (
     ),
     (
         re.compile(
-            r"^赞颂以阿曼娜姆之名亵渎的 (\d+) 个灵魂 "
-            r"范围内的天赋被深渊抑制 渎灵会使物品不稳定。?$"
+            r"^赞颂以(阿曼娜姆|埃曼纳姆|库勒马克|库勒玛克|古加尔|库加尔|库尔加尔|"
+            r"特克罗|特克罗德|乌拉曼)之名亵渎的 (\d+) 个灵魂 "
+            r"范围内的天赋被深渊抑制(?: 渎灵会使物品不稳定。?)?$"
         ),
         lambda m: (
-            f"Glorifying the defilement of {m[1]} souls in tribute to Amanamu\n"
+            f"Glorifying the defilement of {m[2]} souls in tribute to "
+            f"{_ZH_ABYSSAL_LEADERS[m[1]]}\n"
             "Passives in radius are Conquered by the Abyssals\n"
             "Desecration makes this item unstable"
         ),
     ),
     (
-        re.compile(r"^纪念 (\d+) 件(欧罗什|沃拉娜)世系值得传唱的事迹 范围内的天赋被卡古兰抑制$"),
+        re.compile(
+            r"^纪念 (\d+) 件(欧罗什|沃拉娜|梅德维德|梅德韦德)世系值得传唱的事迹 "
+            r"范围内的天赋被卡古兰抑制$"
+        ),
         lambda m: (
             f"Remembrancing {m[1]} songworthy deeds by the line of "
-            f"{'Olroth' if m[2] == '欧罗什' else 'Vorana'}\n"
+            f"{_ZH_KALGUUR_LEADERS[m[2]]}\n"
             "Passives in radius are Conquered by the Kalguur"
         ),
     ),
