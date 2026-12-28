@@ -7,17 +7,9 @@ from typing import Any
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
+from poe2brain.knowledge.affinities import Affinity
 from poe2brain.models.common import AffixSide, Poe2Model, StatRollRange
-
-
-class ItemRarity(StrEnum):
-    NORMAL = "normal"
-    MAGIC = "magic"
-    RARE = "rare"
-    UNIQUE = "unique"
-    GEM = "gem"
-    CURRENCY = "currency"
-    QUEST = "quest"
+from poe2brain.models.enums import ItemRarity as ItemRarity
 
 
 class ModDomain(StrEnum):
@@ -30,6 +22,16 @@ class ModDomain(StrEnum):
     CRAFTED = "crafted"
     CORRUPTED = "corrupted"
     SKILL = "skill"
+
+
+EXPLICIT_DOMAINS = frozenset(
+    {
+        ModDomain.EXPLICIT,
+        ModDomain.FRACTURED,
+        ModDomain.DESECRATED,
+        ModDomain.CRAFTED,
+    }
+)
 
 
 class ItemRequirements(Poe2Model):
@@ -55,6 +57,10 @@ class ParsedMod(Poe2Model):
     required_level: int | None = None
     values: list[float] = Field(default_factory=list)
     roll_ranges: list[StatRollRange] = Field(default_factory=list)
+    roll_min: float | None = None
+    roll_max: float | None = None
+    roll_percentile: float | None = None
+    max_roll: str | None = None
     tags: list[str] = Field(default_factory=list)
     unscalable: bool = False
     bonded: bool = False
@@ -100,6 +106,8 @@ class ParsedItem(Poe2Model):
 
     rune_sockets: int = 0
     socketed_runes: list[str] = Field(default_factory=list)
+    extra_suffixes: int = 0
+    crafted_modifier_limit: int = 1
 
     gem_level: int | None = None
     gem_sockets: int | None = None
@@ -117,10 +125,36 @@ class ParsedItem(Poe2Model):
     fractured: bool = False
     mirrored: bool = False
     veiled_desecrated: bool = False
+    veiled_sides: list[AffixSide] = Field(default_factory=list)
 
     granted_skills: list[str] = Field(default_factory=list)
+    affinities: list[Affinity] = Field(default_factory=list)
     mods: list[ParsedMod] = Field(default_factory=list)
+    prefix_count: int | None = None
+    suffix_count: int | None = None
+    open_prefixes: int | None = None
+    open_suffixes: int | None = None
+    divine_reroll_upside: bool = False
+    craft_verdict: str | None = None
+    stale_base_warnings: list[str] = Field(default_factory=list)
+    unrecognized_mods: list[str] = Field(default_factory=list)
     note: str | None = None
+
+    def crafting_mods(self) -> list[ParsedMod]:
+        """Include occupied, unrevealed sides even though they have no displayed roll."""
+        mods = [mod for mod in self.mods if mod.domain in EXPLICIT_DOMAINS]
+        if self.veiled_desecrated:
+            for side in self.veiled_sides or [AffixSide.NONE]:
+                mods.append(
+                    ParsedMod(
+                        raw_text=f"Desecrated {side.value.title()}"
+                        if side != AffixSide.NONE
+                        else "Desecrated",
+                        domain=ModDomain.DESECRATED,
+                        affix_side=side,
+                    )
+                )
+        return mods
 
     @field_validator("rarity", mode="before")
     @classmethod

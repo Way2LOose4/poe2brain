@@ -8,12 +8,14 @@ import base64
 import binascii
 import json
 import re
+import sqlite3
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 from poe2brain.i18n.slang import JEWEL_BASE_ZH_TO_EN, MAINLAND_UNIQUE_NAMES
+from poe2brain.knowledge.db import GamedataDB
 
 _CATEGORY_PRIORITY: tuple[str, ...] = (
     "ascendancy",
@@ -58,7 +60,9 @@ class LocaleCatalog:
     en_by_category_lower: dict[str, dict[str, str]]
     all_en_lower: dict[str, str]
     item_modifier_templates: dict[str, str]
+    trade_stat_labels: dict[str, dict[str, str]]
     passive_zh_to_en: dict[str, str]
+    keystone_by_string_id: dict[str, str]
     uniques_by_name: dict[str, str]
     uniques_by_slug: dict[str, tuple[str, str]]
     zh_to_unique: dict[str, str]
@@ -67,11 +71,13 @@ class LocaleCatalog:
     dds_to_bases: dict[str, list[tuple[str, int]]]
     dds_to_augment: dict[str, str]
     all_bases: set[str]
+    default_base_by_class: dict[str, str]
     augment_names: set[str]
     active_gems_by_en: dict[str, str]
     support_gems_by_en: dict[str, str]
     gem_kind_by_en: dict[str, str]
     gem_zh_to_en: dict[str, str]
+    support_zh_to_en: dict[str, str]
     spectres: dict[str, tuple[str, str]]
     quests: list[dict[str, Any]]
     # Glossary & pure-Python script fallback tables built from entity_names
@@ -99,6 +105,7 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
     en_by_category_lower: dict[str, dict[str, str]] = {}
     all_en_lower: dict[str, str] = {}
     item_modifier_templates: dict[str, str] = {}
+    trade_stat_labels: dict[str, dict[str, str]] = {}
 
     uniques_by_name: dict[str, str] = {}
     uniques_by_slug: dict[str, tuple[str, str]] = {}
@@ -118,8 +125,6 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
 
     entity_variants: dict[tuple[str, str, str], list[str]] = {}
 
-    from poe2brain.knowledge.db import GamedataDB
-
     with GamedataDB(db_path=db_path) as db:
         for row in db.query_all("SELECT category, en_name, zh_name FROM zh_build_names"):
             cat = str(row["category"])
@@ -135,8 +140,21 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
             gem_zh_to_en.setdefault(zh_sk, en_sk)
             gem_zh_to_en.setdefault(zh_sk.removesuffix("辅助"), en_sk)
 
+        keystone_by_string_id = {
+            str(key): str(name)
+            for key, name in db.query_all(
+                "SELECT string_id, name FROM passive_nodes WHERE is_keystone AND string_id != ''"
+            )
+        }
+        compact: dict[str, set[str]] = {}
         for row in db.query_all("SELECT zh_template, en_template FROM zh_item_modifiers"):
-            item_modifier_templates[str(row["zh_template"])] = str(row["en_template"])
+            zh = str(row["zh_template"])
+            en = str(row["en_template"])
+            item_modifier_templates[zh] = en
+            compact.setdefault("".join(zh.split()), set()).add(" ".join(en.split()))
+        for key, translations in compact.items():
+            if len(translations) == 1:
+                item_modifier_templates.setdefault(key, next(iter(translations)))
 
         for row in db.query_all("SELECT name, base_type FROM uniques WHERE is_live_poe2 = 1"):
             uname = str(row["name"])
@@ -150,18 +168,33 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
                     re.sub(r"[^a-z0-9]", "", uname[4:].lower()), (uname, btype)
                 )
 
+        default_base_candidates: dict[str, tuple[int, str]] = {}
         for row in db.query_all(
-            "SELECT name, drop_level, properties_json FROM base_items WHERE is_live_poe2 = 1"
+            "SELECT name, item_class, drop_level, properties_json "
+            "FROM base_items WHERE is_live_poe2 = 1"
         ):
             bname = str(row["name"])
+            bclass = str(row["item_class"] or "")
             dlvl = int(row["drop_level"] or 1)
             all_bases.add(bname)
+            if (
+                bclass
+                and not bname.startswith("Runeforged")
+                and not bname.startswith("DNT")
+            ):
+                cand = (dlvl, bname)
+                prev = default_base_candidates.get(bclass)
+                if prev is None or cand < prev:
+                    default_base_candidates[bclass] = cand
             en_by_category_lower.setdefault("base_item", {}).setdefault(bname.lower(), bname)
             props = json.loads(str(row["properties_json"] or "{}"))
             dds = str(props.get("dds_file") or "")
             if dds:
                 key = dds.removeprefix("Art/").removesuffix(".dds")
                 dds_to_bases.setdefault(key, []).append((bname, dlvl))
+        default_base_by_class = {
+            bclass: bname for bclass, (_, bname) in default_base_candidates.items()
+        }
 
         for row in db.query_all("SELECT name FROM augments WHERE is_live_poe2 = 1"):
             aname = str(row["name"])
@@ -179,6 +212,9 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
             en_nm = str(row["en_name"])
             loc = str(row["locale"])
             zh_nm = str(row["zh_name"])
+            if cat == "trade_stat":
+                trade_stat_labels.setdefault(loc, {})[en_nm] = zh_nm.strip()
+                continue
             canonical_candidates.setdefault(zh_nm, set()).add(en_nm)
             en_to_locale.setdefault(loc, {}).setdefault(cat, {}).setdefault(en_nm, zh_nm)
             zh_to_en_by_category.setdefault(cat, {}).setdefault(zh_nm, en_nm)
@@ -197,8 +233,11 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
                 gem_zh_to_en.setdefault(zh_nm, en_nm)
                 gem_zh_to_en.setdefault(zh_nm.removesuffix("辅助"), en_nm)
 
+        # A merged support can retain several legacy game IDs. Visit the
+        # name-matched ID last so it wins over the old elemental variants.
         for row in db.query_all(
-            "SELECT id, name, gem_kind FROM gems WHERE is_live_poe2 = 1 ORDER BY id"
+            "SELECT id, name, gem_kind FROM gems WHERE is_live_poe2 = 1 "
+            "ORDER BY id = 'Metadata/Items/Gems/SupportGem' || replace(name, ' ', ''), id"
         ):
             gid = str(row["id"])
             gname = str(row["name"])
@@ -215,6 +254,47 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
                     active_gems_by_en[low] = gid
             gem_kind_by_en.setdefault(low, gkind)
 
+        # Triggered grants have PoB game IDs but are not socketable gem drops.
+        # Keep ordinary gems ahead of item-specific variants of the same name.
+        granted_names: dict[str, str] = {}
+        for gid, name, aliases in db.query_all(
+            "SELECT id, name, alias_ids_json FROM gems WHERE NOT is_live_poe2 "
+            "AND gem_kind = 'active' AND EXISTS "
+            "(SELECT 1 FROM json_each(tags_json) WHERE value = 'trigger') ORDER BY id"
+        ):
+            active_gems_by_en.setdefault(name.lower(), gid)
+            for alias in json.loads(aliases):
+                if alias in build_names["skill"] and alias.lower() not in active_gems_by_en:
+                    granted_names[alias] = name
+
+        # Some renamed supports only have a PoB metadata ID in the client alias
+        # list. Import those IDs without changing the live gem catalog.
+        for name, alias in db.query_all(
+            "SELECT g.name, a.value FROM gems g, json_each(g.alias_ids_json) a "
+            "WHERE NOT g.is_live_poe2 AND g.id LIKE '%/SupportGem%' "
+            "AND a.value LIKE 'Metadata/Items/Gems/%' ORDER BY g.id"
+        ):
+            support_gems_by_en.setdefault(name.lower(), alias)
+
+        # A support and a spirit gem can share a localized label (元素汇流).
+        # Retain both readings so imports can use the socket's support flag.
+        active_zh_to_en: dict[str, str] = {}
+        support_zh_to_en: dict[str, str] = {}
+        for (category, name, _), variants in entity_variants.items():
+            if category != "skill":
+                continue
+            name = granted_names.get(name, name)
+            if name.lower() in active_gems_by_en:
+                target = active_zh_to_en
+            elif name.lower() in support_gems_by_en:
+                target = support_zh_to_en
+            else:
+                continue
+            for variant in variants:
+                target.setdefault(variant, name)
+                target.setdefault(variant.removesuffix("辅助"), name)
+        gem_zh_to_en.update(active_zh_to_en)
+
         for row in db.query_all("SELECT id, name FROM spectres"):
             sname = str(row["name"])
             spectres[sname.lower()] = (str(row["id"]), sname)
@@ -226,9 +306,14 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
             rkind = str(row["reward_kind"])
             if rkind == "skill_points":
                 continue
+            # PoB2 #2812 still reads the original Config input IDs for these bonuses.
+            var = {
+                "The Cisterns": "questInterlude 2Khari CrossingMolten Shrine",
+                "Blighted Crypt": "questInterlude 3Kriar VillageLythara",
+            }.get(row["area"], f"quest{row['act_label']}{row['area']}{row['source']}")
             quests.append(
                 {
-                    "var": f"quest{row['act_label']}{row['area']}{row['source']}",
+                    "var": var,
                     "info": str(row["source"]),
                     "kind": rkind,
                     "stat_text": str(row["stat_text"]),
@@ -263,8 +348,6 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
     # Build unambiguous zh-CN <-> zh-TW PoE2 glossary pairs and script char fallback tables.
     cn_to_tw_cands: dict[str, set[str]] = {}
     tw_to_cn_cands: dict[str, set[str]] = {}
-    s2t_chars: dict[str, set[str]] = {}
-    t2s_chars: dict[str, set[str]] = {}
 
     for cat in ordered_cats:
         cn_map = en_to_locale.get("zh-CN", {}).get(cat, {})
@@ -287,16 +370,31 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
             cn_to_tw_cands.setdefault(cn_u, set()).add(tw_u)
 
     # Character-level Simplified <-> Traditional fallback derived from SQLite zh-TW/zh-TW-s.
+    # Guard against misaligned regional translations of the same length (e.g. zh-TW "獲得藥劑充能"
+    # vs zh-CN "药剂充能获取"): skip zero-overlap pairs and require >=85% dominance over unchanged.
+    unchanged_counts: dict[str, int] = {}
+    s2t_counts: dict[str, dict[str, int]] = {}
+    t2s_counts: dict[str, dict[str, int]] = {}
     for (cat, en_nm, loc), tw_list in entity_variants.items():
         if loc != "zh-TW":
             continue
         tws_list = entity_variants.get((cat, en_nm, "zh-TW-s"), [])
         for tw_str, s_str in zip(tw_list, tws_list, strict=False):
-            if len(tw_str) == len(s_str):
-                for c_s, c_t in zip(s_str, tw_str, strict=False):
-                    if c_s != c_t:
-                        s2t_chars.setdefault(c_s, set()).add(c_t)
-                        t2s_chars.setdefault(c_t, set()).add(c_s)
+            if len(tw_str) != len(s_str) or not tw_str:
+                continue
+            matches = sum(1 for c_s, c_t in zip(s_str, tw_str, strict=False) if c_s == c_t)
+            if matches == 0 and len(tw_str) >= 3:
+                continue
+            for c_s, c_t in zip(s_str, tw_str, strict=False):
+                if c_s == c_t:
+                    unchanged_counts[c_s] = unchanged_counts.get(c_s, 0) + 1
+                else:
+                    s2t_counts.setdefault(c_s, {})[c_t] = (
+                        s2t_counts.setdefault(c_s, {}).get(c_t, 0) + 1
+                    )
+                    t2s_counts.setdefault(c_t, {})[c_s] = (
+                        t2s_counts.setdefault(c_t, {}).get(c_s, 0) + 1
+                    )
 
     zh_cn_to_zh_tw = {
         src: next(iter(dsts)) for src, dsts in cn_to_tw_cands.items() if len(dsts) == 1
@@ -304,12 +402,20 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
     zh_tw_to_zh_cn = {
         src: next(iter(dsts)) for src, dsts in tw_to_cn_cands.items() if len(dsts) == 1
     }
-    s2t_char_table = str.maketrans(
-        {c_s: next(iter(c_ts)) for c_s, c_ts in s2t_chars.items() if len(c_ts) == 1}
-    )
-    t2s_char_table = str.maketrans(
-        {c_t: next(iter(c_ss)) for c_t, c_ss in t2s_chars.items() if len(c_ss) == 1}
-    )
+    s2t_map: dict[str, str] = {}
+    for c_s, dst_counts in s2t_counts.items():
+        best_t, best_n = max(dst_counts.items(), key=lambda kv: kv[1])
+        total_n = sum(dst_counts.values()) + unchanged_counts.get(c_s, 0)
+        if best_n >= 2 and best_n / total_n >= 0.85:
+            s2t_map[c_s] = best_t
+    t2s_map: dict[str, str] = {}
+    for c_t, src_counts in t2s_counts.items():
+        best_s, best_n = max(src_counts.items(), key=lambda kv: kv[1])
+        total_n = sum(src_counts.values()) + unchanged_counts.get(c_t, 0)
+        if best_n >= 2 and best_n / total_n >= 0.85:
+            t2s_map[c_t] = best_s
+    s2t_char_table = str.maketrans(s2t_map)
+    t2s_char_table = str.maketrans(t2s_map)
 
     return LocaleCatalog(
         build_names=build_names,
@@ -320,7 +426,9 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
         en_by_category_lower=en_by_category_lower,
         all_en_lower=all_en_lower,
         item_modifier_templates=item_modifier_templates,
+        trade_stat_labels=trade_stat_labels,
         passive_zh_to_en=passive_zh_to_en,
+        keystone_by_string_id=keystone_by_string_id,
         uniques_by_name=uniques_by_name,
         uniques_by_slug=uniques_by_slug,
         zh_to_unique=zh_to_unique,
@@ -329,11 +437,13 @@ def load_locale_catalog(db_path: Path | None = None) -> LocaleCatalog:
         dds_to_bases=dds_to_bases,
         dds_to_augment=dds_to_augment,
         all_bases=all_bases,
+        default_base_by_class=default_base_by_class,
         augment_names=augment_names,
         active_gems_by_en=active_gems_by_en,
         support_gems_by_en=support_gems_by_en,
         gem_kind_by_en=gem_kind_by_en,
         gem_zh_to_en=gem_zh_to_en,
+        support_zh_to_en=support_zh_to_en,
         spectres=spectres,
         quests=quests,
         zh_cn_to_zh_tw=zh_cn_to_zh_tw,
@@ -357,3 +467,62 @@ def build_names_zh() -> dict[str, dict[str, str]]:
 def canonical_chinese_names() -> dict[str, str]:
     """Return unambiguous `zh_name -> en_name` mappings from the cached `LocaleCatalog`."""
     return get_locale_catalog().canonical_zh_to_en
+
+
+# PoB groups support gems with skills and keystones with passives. GGG splits them.
+_ENTITY_TYPES = {
+    "gem": ("gem", "skill"),
+    "skill": ("skill", "gem"),
+    "granted_skill": ("skill",),
+    "passive": ("passive", "keystone"),
+    "passive_node": ("passive", "keystone"),
+    "notable": ("passive",),
+    "mechanic_fact": ("keystone", "keyword", "gem", "unique", "passive"),
+    "spectre": ("monster",),
+    "augment": ("base_item",),
+    "currency": ("base_item",),
+}
+
+
+def lookup_entity_name(
+    db: GamedataDB, text: str, category: str | None = None, *, lang: str = "en"
+) -> str | None:
+    """Look up an exact official name in either direction, respecting entity type."""
+    try:
+        if lang == "en":
+            rows = db.query_all(
+                "SELECT entity_type, en FROM entity_names_i18n WHERE name = ?", (text,)
+            )
+        else:
+            rows = db.query_all(
+                "SELECT entity_type, name FROM entity_names_i18n WHERE en = ? COLLATE NOCASE "
+                "AND lang = ?",
+                (text, lang),
+            )
+    except sqlite3.OperationalError:
+        try:
+            if lang == "en":
+                rows = db.query_all(
+                    "SELECT category, en_name FROM entity_names WHERE zh_name = ?", (text,)
+                )
+            else:
+                rows = db.query_all(
+                    "SELECT category, zh_name FROM entity_names WHERE en_name = ? COLLATE NOCASE "
+                    "AND (lower(locale) = lower(?) OR lower(locale) LIKE lower(?) || '-%')",
+                    (text, lang, lang),
+                )
+        except sqlite3.OperationalError:
+            return None
+    matches: dict[str, set[str]] = {}
+    for kind, name in rows:
+        matches.setdefault(kind, set()).add(name)
+    kinds = (
+        _ENTITY_TYPES.get(category, (category,))
+        if category
+        else ("gem", "unique", "keystone", *_CATEGORY_PRIORITY, *matches)
+    )
+    for kind in kinds:
+        if kind in matches:
+            names = matches[kind]
+            return next(iter(names)) if len(names) == 1 else None
+    return None

@@ -216,7 +216,7 @@ def _make_service(bridge: FakePob2Bridge) -> BuildService:
 
 def test_fix_gaps_full_cascade_with_quests_runes_catalysts_passives_and_pob_verify() -> None:
     """Exercise all 5 stages end-to-end: quest rewards, overwriteable vs socket-bound runes,
-    jewellery 20% catalyst math, passive node fallback + exact 0.5.5 Gold cost, and PoB2
+    jewellery 20% catalyst math, passive node fallback + exact PoE2 Gold cost, and PoB2
     scratch-slot verification.
     """
     summary = {
@@ -288,7 +288,7 @@ def test_fix_gaps_full_cascade_with_quests_runes_catalysts_passives_and_pob_veri
                 "type": "Helmet",
                 "corrupted": False,
                 "runeSockets": 2,
-                # Atziri's Soul Core of Devotion is is_socket_bound=1 in SQLite 0.5.5!
+                # Atziri's Soul Core of Devotion is is_socket_bound=1 in SQLite!
                 "runes": ["Atziri's Soul Core of Devotion", "Greater Iron Rune"],
                 "raw": (
                     "Rarity: RARE\nAtziri Crown\nKamasan Tiara\nSockets: S S\n"
@@ -738,6 +738,20 @@ def test_optimize_spirit_normal_headroom_provenance_support_adders_and_both_weap
     """
     summary = {
         "character": {"level": 85, "className": "Monk", "ascendancyName": "Invoker"},
+        "weaponSwap": {
+            "alternateSets": [
+                {
+                    "set": 2,
+                    "stats": {
+                        "CalculatedWeaponSet": 2,
+                        "SpiritCalculated": True,
+                        "Spirit": 160,
+                        "SpiritReserved": 100,  # Herald with Clarity (40) + Blink (60)
+                        "SpiritUnreserved": 60,
+                    },
+                }
+            ],
+        },
         "stats": {
             "CalculatedWeaponSet": 1,
             "SpiritCalculated": True,
@@ -867,6 +881,7 @@ def test_optimize_spirit_normal_headroom_provenance_support_adders_and_both_weap
     ws1, ws2 = report.weapon_set_pools[0], report.weapon_set_pools[1]
     assert ws1.weapon_set == 1 and ws1.spirit_total == 160 and ws1.spirit_reserved == 70
     assert ws1.spirit_unreserved == 90 and ws1.is_overflowing is False
+    assert ws2.spirit_calculated
     assert ws2.weapon_set == 2 and ws2.spirit_total == 160 and ws2.spirit_reserved == 100
     assert ws2.spirit_unreserved == 60 and "Blink" in ws2.active_skill_names
 
@@ -883,6 +898,14 @@ def test_optimize_spirit_normal_headroom_provenance_support_adders_and_both_weap
     assert report.next_breakpoint.additional_spirit_needed > 0
     assert any("Soul Core of Azcapa" in w for w in report.next_breakpoint.ways_to_gain)
     assert any("Carved Majesty" in w for w in report.next_breakpoint.ways_to_gain)
+
+    # A Set 2 skill alone cannot establish that set's Spirit capacity.
+    del bridge.slots["main"]["weaponSwap"]
+    missing = optimize_spirit_reservations(svc, slot="main", weapon_set=2)
+    assert missing.capacity is None
+    second = missing.weapon_set_pools[1]
+    assert not second.spirit_calculated
+    assert second.spirit_total is second.spirit_reserved is second.spirit_unreserved is None
 
 
 def test_optimize_spirit_overflow_resolution_locks_excludes_and_extra_spirit() -> None:
@@ -1022,7 +1045,7 @@ def test_optimize_spirit_overflow_resolution_locks_excludes_and_extra_spirit() -
 
 def test_optimize_spirit_objective_changes_selection_with_candidate_skills() -> None:
     """With capacity=60 and candidates Herald of Ice (30, DPS) + Herald of Thunder (30, DPS)
-    vs Ghost Dance (30, EHP) + Grim Feast (30, EHP), dps vs ehp objectives pick the right pair.
+    vs Ghost Dance (30, EHP) + Convalescence (30, EHP), dps vs ehp objectives pick the right pair.
     """
     summary = {
         "character": {"level": 80},
@@ -1044,7 +1067,7 @@ def test_optimize_spirit_objective_changes_selection_with_candidate_skills() -> 
     bridge = FakePob2Bridge(summary)
     svc = _make_service(bridge)
 
-    cands = ["Herald of Ice", "Herald of Thunder", "Ghost Dance", "Grim Feast"]
+    cands = ["Herald of Ice", "Herald of Thunder", "Ghost Dance", "Convalescence"]
     rep_dps = optimize_spirit_reservations(
         svc,
         candidate_skills=cands,
@@ -1061,7 +1084,7 @@ def test_optimize_spirit_objective_changes_selection_with_candidate_skills() -> 
     dps_names = {s.skill_name for s in rep_dps.selected_skills}
     ehp_names = {s.skill_name for s in rep_ehp.selected_skills}
     assert dps_names == {"Herald of Ice", "Herald of Thunder"}
-    assert ehp_names == {"Ghost Dance", "Grim Feast"}
+    assert ehp_names == {"Ghost Dance", "Convalescence"}
 
 
 def test_fix_gaps_already_capped_returns_zero_steps() -> None:
@@ -1416,10 +1439,10 @@ def test_spirit_knapsack_fast_path_db_close_cli_objectives_and_real_ws2(
 
     from typer.testing import CliRunner
 
-    from poe2brain import mcp_server as mcp_mod
     from poe2brain.cli import app
     from poe2brain.config import get_pob2_paths
     from poe2brain.knowledge.db import GamedataDB
+    from poe2brain.mcp import common
     from poe2brain.pob.bridge import POB_SOCKET_ENV_VAR
 
     prime_items = [
@@ -1494,7 +1517,7 @@ Implicits: 0
     monkeypatch.setenv("POE2BRAIN_POB2_DIR", str(get_pob2_paths().root_dir))
     monkeypatch.setenv("POE2BRAIN_NO_UPDATE_CHECK", "1")
     monkeypatch.setenv(POB_SOCKET_ENV_VAR, str(pob_daemon_socket))
-    mcp_mod.close_services()
+    common.close_services()
 
     xml_file = tmp_path / "spirit_cli.xml"
     xml_file.write_text(ws2_xml, encoding="utf-8")
@@ -1559,3 +1582,41 @@ def test_pob2_measured_spirit_scoring_and_sqlite_augment_catalog(
     assert "Blink" in by_name
     assert "PoB2-measured" not in by_name["Blink"].rationale
     assert by_name["Archmage"].value_score > by_name["Blink"].value_score
+
+
+def test_rune_optimizer_defaults_to_calculated_weapon_set() -> None:
+    service = _make_service(
+        FakePob2Bridge(
+            {
+                "stats": {"CalculatedWeaponSet": 3},
+                "skills": {"itemTabWeaponSet": 1},
+                "items": [
+                    {"slot": "Weapon 1", "type": "Wand", "runeSockets": 1},
+                    {"slot": "Weapon 1 Set 3", "type": "Wand", "runeSockets": 2},
+                ],
+            }
+        )
+    )
+    report = service.optimize_rune_sockets(offline_prices=True)
+    assert report.weapon_sockets == 2
+    assert {r.equipment_slot for r in report.recommendations} == {"Weapon 1 Set 3"}
+
+
+def test_steiner_roots_exclude_inactive_weapon_passives() -> None:
+    from unittest.mock import Mock
+
+    from poe2brain.pob.tree_ops import solve_steiner_tree
+
+    service = Mock()
+    service.bridge.call.return_value = {
+        "stats": {"CalculatedWeaponSet": 1},
+        "tree": {
+            "treeVersion": "1_0",
+            "allocatedNodeIds": [10364, 42857],
+            "weaponSet3NodeIds": [42857],
+        },
+    }
+    service.diff_passive_nodes.return_value = {}
+    report = solve_steiner_tree(service, [7576])
+    assert report.added_node_ids == [42857, 7576]
+    assert report.total_points_needed == 2

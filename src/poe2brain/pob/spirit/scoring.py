@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""SQLite Spirit cost lookups, archetype detection, and skill value scoring for PoE2 0.5.5."""
+"""SQLite Spirit cost lookups, archetype detection, and skill value scoring for PoE2."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from poe2brain.knowledge.service import KnowledgeService
 from poe2brain.models.builds import BuildStats
 from poe2brain.pob.bridge import Pob2Bridge
 from poe2brain.pob.spirit.models import SpiritObjective, SpiritRole
 
 if TYPE_CHECKING:
+    from poe2brain.knowledge.service import KnowledgeService
     from poe2brain.pob.service import BuildService
 
 
@@ -37,7 +37,7 @@ class MeasuredSpiritImpact:
             or abs(self.life_regen_pct) >= 2.0
         )
 
-# Verified Patch 0.5.5 Spirit skill/support scoring profiles:
+# Verified PoE2 Spirit skill/support scoring profiles:
 # name -> (role, dps_base, ehp_base, sustain_base, utility_base, archetype_hint, rationale)
 _CURATED_SPIRIT_PROFILES: dict[str, tuple[SpiritRole, float, float, float, float, str, str]] = {
     "archmage": ("core", 95.0, 0.0, 0.0, 0.0, "caster", "Core mana-scaling lightning spell engine"),
@@ -130,8 +130,9 @@ _CURATED_SPIRIT_PROFILES: dict[str, tuple[SpiritRole, float, float, float, float
         0.0,
         0.0,
         0.0,
-        "chaos",
-        "Automatic Wither stacks for Chaos damage builds",
+        "dot",
+        "Automatic Wither stacks (+50% Damage Taken over Time at 10 stacks — "
+        "applies to ALL DoT types in PoE2 1.0.0)",
     ),
     "overwhelming presence": (
         "dps",
@@ -140,7 +141,8 @@ _CURATED_SPIRIT_PROFILES: dict[str, tuple[SpiritRole, float, float, float, float
         0.0,
         6.0,
         "any",
-        "Lowers enemy Stun & Elemental Ailment thresholds in Presence",
+        "Lowers enemy Stun & Elemental Ailment thresholds in Presence "
+        "(PoE2 1.0.0: reduced -> less)",
     ),
     "raging spirits": (
         "dps",
@@ -170,13 +172,59 @@ _CURATED_SPIRIT_PROFILES: dict[str, tuple[SpiritRole, float, float, float, float
         "Massive more Evasion stages + gale knockback on hit",
     ),
     "grim feast": (
-        "ehp",
+        "utility",
         0.0,
-        54.0,
-        6.0,
+        2.0,
+        0.0,
         0.0,
         "es",
-        "Overflowing Energy Shield remnants for up to 2x ES pool",
+        "Legacy/disabled since 0.2.0 — replace with Convalescence or Ghost Dance",
+    ),
+    "projected mirage": (
+        "dps",
+        52.0,
+        0.0,
+        0.0,
+        6.0,
+        "attack",
+        "Autonomous Mirage firing your bow/attack skill (renamed from Mirage Archer in 1.0)",
+    ),
+    "mirage archer": (
+        "dps",
+        52.0,
+        0.0,
+        0.0,
+        6.0,
+        "attack",
+        "Autonomous Mirage firing your bow/attack skill (renamed Projected Mirage in 1.0)",
+    ),
+    "alchemist's boon": (
+        "sustain",
+        8.0,
+        22.0,
+        36.0,
+        6.0,
+        "life",
+        "Tier 4 persistent flask-recovery and charge buff",
+    ),
+    "plague bearer": (
+        "dps",
+        44.0,
+        0.0,
+        0.0,
+        4.0,
+        "dot",
+        "Stores Poison damage and releases Necrotic Poison burst in PoE2 1.0.0",
+    ),
+    "charge regulation": (
+        "dps",
+        30.0,
+        12.0,
+        0.0,
+        4.0,
+        "any",
+        "Charge-scaling buff (PoE2 1.0.0 double nerf: Frenzy Skill Speed "
+        "24-25% -> 18-19% and Power Crit reduced)",
     ),
     "convalescence": (
         "ehp",
@@ -306,7 +354,6 @@ _AUTO_CANDIDATE_NAMES: tuple[str, ...] = (
     "Vitality I",
     "Ghost Dance",
     "Wind Dancer",
-    "Grim Feast",
     "Herald of Ice",
     "Herald of Thunder",
     "Herald of Ash",
@@ -329,6 +376,24 @@ def _lookup_skill_mechanics(
     probes = [cleaned]
     if not cleaned.endswith((" I", " II", " III")):
         probes.append(f"{cleaned} I")
+    if cleaned.lower() == "projected mirage":
+        probes.append("Mirage Archer")
+
+    def _row_result(
+        row: Any, fallback_name: str | None = None
+    ) -> tuple[str, int | None, list[str]]:
+        l20 = row["spirit_res_l20"]
+        l1 = row["spirit_res_l1"]
+        cost: int | None = None
+        if l20 is not None and int(l20) > 0:
+            cost = int(l20)
+        elif l1 is not None and int(l1) > 0:
+            cost = int(l1)
+        try:
+            stypes = [str(t) for t in json.loads(row["skill_types_json"] or "[]")]
+        except Exception:
+            stypes = []
+        return str(fallback_name or row["name"]), cost, stypes
 
     for probe in probes:
         rows = ks.db.query_all(
@@ -343,15 +408,50 @@ def _lookup_skill_mechanics(
             (probe,),
         )
         if rows:
-            row = rows[0]
-            l20 = row["spirit_res_l20"]
-            l1 = row["spirit_res_l1"]
-            cost = int(l20) if (l20 is not None and int(l20) > 0) else int(l1)
+            return _row_result(rows[0])
+
+        # Direct-datc64 1.0+ SQLite stores internal skill_ids (e.g. SupportClarityPlayer)
+        # in skill_mechanics.name for supports; resolve via gems.alias_ids_json -> skill_id.
+        gem_row = ks.db.query_one(
+            """
+            SELECT name, id, alias_ids_json
+            FROM gems
+            WHERE lower(name) = lower(?)
+            ORDER BY is_live_poe2 DESC
+            LIMIT 1
+            """,
+            (probe,),
+        )
+        if gem_row is not None:
+            alias_ids: list[str] = []
             try:
-                stypes = [str(t) for t in json.loads(row["skill_types_json"] or "[]")]
+                raw_aliases = json.loads(gem_row["alias_ids_json"] or "[]")
+                alias_ids = [str(a) for a in raw_aliases if isinstance(a, str) and a]
             except Exception:
-                stypes = []
-            return str(row["name"]), cost, stypes
+                alias_ids = []
+            gem_id = str(gem_row["id"] or "")
+            if gem_id:
+                alias_ids.append(gem_id)
+                alias_ids.append(gem_id.rsplit("/", 1)[-1])
+            seen_ids = list(dict.fromkeys(alias_ids))
+            if seen_ids:
+                placeholders = ",".join("?" for _ in seen_ids)
+                sm_rows = ks.db.query_all(
+                    f"""
+                    SELECT name, spirit_res_l1, spirit_res_l20, skill_types_json
+                    FROM skill_mechanics
+                    WHERE skill_id IN ({placeholders})
+                    ORDER BY (
+                        COALESCE(spirit_res_l20, 0) > 0
+                        OR COALESCE(spirit_res_l1, 0) > 0
+                    ) DESC,
+                             COALESCE(spirit_res_l20, spirit_res_l1, 999999) ASC
+                    LIMIT 4
+                    """,
+                    tuple(seen_ids),
+                )
+                if sm_rows:
+                    return _row_result(sm_rows[0], fallback_name=str(gem_row["name"]))
 
     row_any = ks.db.query_one(
         """
@@ -363,11 +463,7 @@ def _lookup_skill_mechanics(
         (cleaned,),
     )
     if row_any is not None:
-        try:
-            stypes = [str(t) for t in json.loads(row_any["skill_types_json"] or "[]")]
-        except Exception:
-            stypes = []
-        return str(row_any["name"]), None, stypes
+        return _row_result(row_any)
     return cleaned, None, []
 
 
@@ -408,13 +504,53 @@ def _detect_archetype(
         tok in skill_text
         for tok in ("essence drain", "contagion", "hexblast", "poison", "dark effigy", "chaos")
     )
+    is_dot = any(
+        tok in skill_text
+        for tok in (
+            "essence drain",
+            "contagion",
+            "poison",
+            "toxic",
+            "gas arrow",
+            "vine arrow",
+            "plague bearer",
+            "bleed",
+            "rake",
+            "ignite",
+            "incinerate",
+            "burning",
+            "decay",
+            "necrotic",
+            "dark effigy",
+            "damage over time",
+        )
+    ) or "dot" in str(stats.effective_dps_source or "").lower()
+    has_withering_disintegration = any(
+        "withering disintegration" in ks_nm.lower() for ks_nm in stats.keystones
+    )
+    has_blackflame = any(
+        "blackflame" in (str(it.get("name") or "") + " " + str(it.get("baseName") or "")).lower()
+        for it in items
+        if isinstance(it, Mapping)
+    )
     is_caster = any(tok in weapon_types for tok in ("wand", "staff", "focus", "sceptre")) or any(
         tok in skill_text
         for tok in ("spark", "arc", "comet", "frostbolt", "fireball", "ball lightning", "archmage")
     )
     is_attack = any(
         tok in weapon_types
-        for tok in ("bow", "crossbow", "quarterstaff", "mace", "spear", "sword", "axe", "claw")
+        for tok in (
+            "bow",
+            "crossbow",
+            "quarterstaff",
+            "mace",
+            "spear",
+            "sword",
+            "axe",
+            "claw",
+            "dagger",
+            "trap",
+        )
     ) or (not is_caster and not is_minion)
     return {
         "es": is_es,
@@ -425,6 +561,9 @@ def _detect_archetype(
         "crit": is_crit,
         "minion": is_minion,
         "chaos": is_chaos,
+        "dot": is_dot,
+        "withering_disintegration": has_withering_disintegration,
+        "blackflame": has_blackflame,
         "caster": is_caster,
         "attack": is_attack,
         "ci": stats.chaos_immune,
@@ -462,30 +601,28 @@ def _disable_skill_group_in_xml(base_xml: str, group_index: int) -> str | None:
     return ET.tostring(root, encoding="unicode")
 
 
-def measure_spirit_skills_in_pob(
+def probe_spirit_impacts_in_pob(
     service: BuildService,
     slot: str,
     baseline_stats: BuildStats,
     *,
     equipped_groups: Sequence[tuple[str, int]] = (),
     candidate_skills: Sequence[tuple[str, Sequence[str]]] = (),
+    include_spirit_sources: bool = False,
     max_equipped_probes: int = 6,
     max_candidate_probes: int = 6,
-) -> dict[str, MeasuredSpiritImpact]:
-    """Measure modeled Spirit skills directly in PoB2 before falling back to static profiles.
+) -> tuple[dict[str, MeasuredSpiritImpact], list[dict[str, Any]] | None]:
+    """Measure modeled Spirit skills directly in PoB2 via single batched CoW Lua RPC,
+    optionally returning Spirit provenance rows in the same round-trip.
 
-    Uses a single isolated scratch slot: equipped enabled Spirit skills are toggled OFF in XML
-    to measure their exact marginal contribution; candidate active Spirit skills are pasted ON
-    and rolled back via `undo`. Skills with ~0% delta in PoB2 remain unmodeled (`is_modeled=False`)
-    so `_score_spirit_skill` falls back cleanly to curated profiles.
+    Falls back cleanly to scratch-slot XML probing if a mock/legacy bridge lacks
+    `probe_spirit_impacts`.
     """
-    if not equipped_groups and not candidate_skills:
-        return {}
     if not (
         isinstance(service.bridge, Pob2Bridge)
         or getattr(service.bridge, "supports_spirit_probe", False)
     ):
-        return {}
+        return {}, None
 
     eq_list = list(equipped_groups)[:max_equipped_probes]
     cand_list = [
@@ -493,10 +630,48 @@ def measure_spirit_skills_in_pob(
         for name, stypes in candidate_skills
         if "support" not in {s.lower() for s in stypes}
     ][:max_candidate_probes]
-    if not eq_list and not cand_list:
-        return {}
+    if not eq_list and not cand_list and not include_spirit_sources:
+        return {}, None
 
-    measured: dict[str, MeasuredSpiritImpact] = {}
+    try:
+        res = service.bridge.call(
+            "probe_spirit_impacts",
+            {
+                "slot": slot,
+                "equippedGroups": [
+                    {"skillName": sk_name, "groupIndex": int(g_idx)} for sk_name, g_idx in eq_list
+                ],
+                "candidateSkills": [{"skillName": c_name} for c_name, _ in cand_list],
+                "includeSpiritSources": include_spirit_sources,
+            },
+        )
+        raw_impacts = res.get("impacts") if isinstance(res, Mapping) else None
+        measured: dict[str, MeasuredSpiritImpact] = {}
+        if isinstance(raw_impacts, Mapping):
+            for k, v in raw_impacts.items():
+                if not isinstance(v, Mapping):
+                    continue
+                measured[str(k).strip().lower()] = MeasuredSpiritImpact(
+                    dps_pct=round(float(v.get("dpsPct") or 0.0), 2),
+                    ehp_pct=round(float(v.get("ehpPct") or 0.0), 2),
+                    mana_regen_pct=round(float(v.get("manaRegenPct") or 0.0), 2),
+                    life_regen_pct=round(float(v.get("lifeRegenPct") or 0.0), 2),
+                )
+        raw_sources = res.get("spiritSources") if isinstance(res, Mapping) else None
+        sources_list = (
+            [dict(row) for row in raw_sources if isinstance(row, Mapping)]
+            if isinstance(raw_sources, list)
+            else None
+        )
+        return measured, sources_list
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        pass
+
+    if not eq_list and not cand_list:
+        return {}, None
+
+    # Fallback for mock bridges (`supports_spirit_probe=True`) without `probe_spirit_impacts`.
+    measured = {}
     try:
         with service._scratch_slot(slot, prefix="spirit_probe", restore_slot=slot) as tmp:
             mutated_xml = False
@@ -522,7 +697,7 @@ def measure_spirit_skills_in_pob(
                                 off_stats.life_regen, baseline_stats.life_regen
                             ),
                         )
-                    except Exception:
+                    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                         continue
                 if mutated_xml and cand_list:
                     service.bridge.call("load_build_xml", {"slot": tmp, "xml": base_xml})
@@ -549,12 +724,12 @@ def measure_spirit_skills_in_pob(
                             baseline_stats.life_regen, on_stats.life_regen
                         ),
                     )
-                except Exception:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                     continue
     except Exception:
-        return measured
+        return measured, None
 
-    return measured
+    return measured, None
 
 
 def _score_spirit_skill(
@@ -641,37 +816,71 @@ def _score_spirit_skill(
                 rationale = "Persistent Spirit skill/support"
 
         arch_mult = 1.0
-        if hint == "es":
-            arch_mult = 1.25 if archetype["es"] else 0.45
-        elif hint == "es_evasion":
-            if archetype["es"] and archetype["evasion"]:
+        if low == "withering presence":
+            if archetype.get("dot"):
                 arch_mult = 1.35
-            elif archetype["es"]:
-                arch_mult = 1.05
+                rationale = (
+                    "Automatic Wither stacks (+50% Damage Taken over Time at 10 stacks — "
+                    "applies to ALL DoT types in PoE2 1.0.0)"
+                )
+            elif archetype.get("withering_disintegration"):
+                arch_mult = 1.30
+                rationale = (
+                    "Automatic Wither stacks (Withering Disintegration makes Withered "
+                    "increase Chaos Hit damage taken in PoE2 1.0.0)"
+                )
+            elif archetype.get("blackflame"):
+                arch_mult = 1.25
+                rationale = (
+                    "Automatic Wither stacks (Blackflame applies Withered to Fire Hit "
+                    "damage taken in PoE2 1.0.0)"
+                )
+            elif archetype.get("chaos"):
+                arch_mult = 0.15
+                rationale = (
+                    "PoE2 1.0.0: Withered is DoT-only (+5% DoT taken/stack) — 0% benefit "
+                    "for Chaos Hits without Withering Disintegration"
+                )
             else:
-                arch_mult = 0.40
-        elif hint == "evasion":
-            arch_mult = 1.25 if archetype["evasion"] else 0.50
-        elif hint == "armour":
-            arch_mult = 1.25 if archetype["armour"] else 0.45
-        elif hint == "armour_evasion":
-            arch_mult = 1.20 if (archetype["armour"] or archetype["evasion"]) else 0.55
-        elif hint == "life":
-            arch_mult = 0.10 if archetype["ci"] else (1.15 if archetype["life"] else 0.75)
-        elif hint == "mana":
-            arch_mult = (
-                1.45 if archetype["mana_strained"] else (1.10 if archetype["caster"] else 0.75)
-            )
-        elif hint == "caster":
-            arch_mult = 1.20 if archetype["caster"] else 0.65
-        elif hint == "attack":
-            arch_mult = 1.20 if archetype["attack"] else 0.55
-        elif hint == "crit":
-            arch_mult = 1.25 if archetype["crit"] else 0.70
-        elif hint == "minion":
-            arch_mult = 1.30 if archetype["minion"] else 0.55
-        elif hint == "chaos":
-            arch_mult = 1.30 if archetype["chaos"] else 0.50
+                arch_mult = 0.35
+                rationale = (
+                    "PoE2 1.0.0: Withered applies to Damage over Time only "
+                    "(low value for non-DoT builds)"
+                )
+        else:
+            if hint == "es":
+                arch_mult = 1.25 if archetype["es"] else 0.45
+            elif hint == "es_evasion":
+                if archetype["es"] and archetype["evasion"]:
+                    arch_mult = 1.35
+                elif archetype["es"]:
+                    arch_mult = 1.05
+                else:
+                    arch_mult = 0.40
+            elif hint == "evasion":
+                arch_mult = 1.25 if archetype["evasion"] else 0.50
+            elif hint == "armour":
+                arch_mult = 1.25 if archetype["armour"] else 0.45
+            elif hint == "armour_evasion":
+                arch_mult = 1.20 if (archetype["armour"] or archetype["evasion"]) else 0.55
+            elif hint == "life":
+                arch_mult = 0.10 if archetype["ci"] else (1.15 if archetype["life"] else 0.75)
+            elif hint == "mana":
+                arch_mult = (
+                    1.45 if archetype["mana_strained"] else (1.10 if archetype["caster"] else 0.75)
+                )
+            elif hint == "caster":
+                arch_mult = 1.20 if archetype["caster"] else 0.65
+            elif hint == "attack":
+                arch_mult = 1.20 if archetype["attack"] else 0.55
+            elif hint == "crit":
+                arch_mult = 1.25 if archetype["crit"] else 0.70
+            elif hint == "minion":
+                arch_mult = 1.30 if archetype["minion"] else 0.55
+            elif hint == "dot":
+                arch_mult = 1.30 if (archetype.get("dot") or archetype["chaos"]) else 0.45
+            elif hint == "chaos":
+                arch_mult = 1.30 if archetype["chaos"] else 0.50
 
         if percent_reserved > 0.0 and support_flat_reserved > 0:
             rationale = (

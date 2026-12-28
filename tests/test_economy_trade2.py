@@ -27,9 +27,7 @@ from poe2brain.trade.trade2_client import (
 
 def test_strip_poe2_wiki_markup() -> None:
     assert strip_wiki_markup("+142 to [MaximumLife|maximum Life]") == "+142 to maximum Life"
-    assert (
-        strip_wiki_markup("27% increased [Physical] Damage") == "27% increased Physical Damage"
-    )
+    assert strip_wiki_markup("27% increased [Physical] Damage") == "27% increased Physical Damage"
     assert (
         strip_wiki_markup("[ManaLeech|Leeches] 5.62% of [Physical|Physical] Damage as Mana")
         == "Leeches 5.62% of Physical Damage as Mana"
@@ -705,7 +703,7 @@ def test_economy_service_normalization_bulk_zero_guard_and_no_stash_url(tmp_path
         http_client.close()
 
 
-def test_trade2_exchange_defaults_status_to_online(tmp_path: Path) -> None:
+def test_trade2_exchange_defaults_status_to_securable(tmp_path: Path) -> None:
     import asyncio
     import json as _json
 
@@ -739,7 +737,7 @@ def test_trade2_exchange_defaults_status_to_online(tmp_path: Path) -> None:
         assert res_any.id == "exch_123"
         res_async = asyncio.run(tclient.aexchange("divine", "chaos", league="Forbidden Rites"))
         assert res_async.id == "exch_123"
-        assert seen_exchange_statuses == ["online", "any", "online"]
+        assert seen_exchange_statuses == ["securable", "any", "securable"]
     finally:
         http_client.close()
 
@@ -1107,9 +1105,9 @@ def test_economy_reliquary_key_disambiguation_troll_filter_and_lag_free_spread(
 
         bulk = econ.get_bulk_crafting_prices("Forbidden Rites")
         assert bulk["omen-of-the-liege"] is not None
-        assert bulk["omen-of-the-liege"].exalted == pytest.approx(25.0)
+        assert bulk["omen-of-the-liege"].exalted == pytest.approx(0.06 * 450.0)
         assert bulk["prismatic-alloy"] is not None
-        assert bulk["prismatic-alloy"].exalted == pytest.approx(25.0)
+        assert bulk["prismatic-alloy"].exalted == pytest.approx(0.06 * 450.0)
         assert (
             bulk["orb-of-transmutation"].exalted  # type: ignore[union-attr]
             <= bulk["greater-orb-of-transmutation"].exalted  # type: ignore[union-attr]
@@ -1131,6 +1129,7 @@ def test_economy_reliquary_key_disambiguation_troll_filter_and_lag_free_spread(
         http_client.close()
 
 
+@pytest.mark.live
 def test_live_economy_service_forbidden_rites(tmp_path: Path) -> None:
     with EconomyService(cache_dir=tmp_path) as econ:
         leagues = econ.list_leagues()
@@ -1139,43 +1138,29 @@ def test_live_economy_service_forbidden_rites(tmp_path: Path) -> None:
 
         rates = econ.get_reference_rates(DEFAULT_LEAGUE)
         assert rates.exalted == 1.0
-        assert rates.divine_exalted > 50.0
-        assert rates.chaos_exalted > 1.0
+        assert rates.divine_exalted > rates.chaos_exalted > 0
 
-        queries = [
-            "exalted",
-            "Divine Orb",
-            "Omen of Whittling",
-            "Greater Essence of Sorcery",
-            "Soul Core of Tacati",
-            "Iron Rune",
-            "Ancient Jawbone",
-            "Exceptional Verisium",
-            "Uncut Skill Gem (Level 18)",
-            "Tecrod's Revenge",
-            "Mageblood",
-        ]
-        for q in queries:
+        # Currency trades start before endgame uniques and high-tier crafting materials.
+        for q in ("exalted", "Divine Orb", "Chaos Orb", "Regal Orb", "Iron Rune"):
             quote = econ.get_price(q, league=DEFAULT_LEAGUE)
             assert quote is not None, f"Expected live quote for {q!r} in {DEFAULT_LEAGUE}"
+            assert quote.league == DEFAULT_LEAGUE
             assert quote.exalted > 0
-            assert quote.chaos is not None and quote.chaos > 0
-            assert quote.divine is not None and quote.divine > 0
-
-        assert econ.get_price("exalted", league=DEFAULT_LEAGUE).exalted == 1.0  # type: ignore[union-attr]
-        atd_live = econ.get_price("Against the Darkness", league=DEFAULT_LEAGUE)
-        assert atd_live is not None and atd_live.category == "jewel"
+            assert quote.chaos == pytest.approx(quote.exalted / rates.chaos_exalted)
+            assert quote.divine == pytest.approx(quote.exalted / rates.divine_exalted)
 
         bulk = econ.get_bulk_crafting_prices(DEFAULT_LEAGUE)
         assert bulk["exalted"] is not None and bulk["exalted"].exalted == 1.0
-        assert bulk["omen-of-whittling"] is not None and bulk["omen-of-whittling"].exalted > 1.0
+        assert bulk["divine"] is not None and bulk["divine"].exalted == rates.divine_exalted
+        assert bulk["chaos"] is not None and bulk["chaos"].exalted == rates.chaos_exalted
+        assert "omen-of-whittling" in bulk
         assert all(v is None or v.exalted > 0 for v in bulk.values())
 
-        ritual_quotes = econ.get_currencies_by_category("ritual", league=DEFAULT_LEAGUE)
-        assert len(ritual_quotes) >= 10
-
-        acc_uniques = econ.get_uniques_by_category("accessory", league=DEFAULT_LEAGUE, per_page=30)
-        assert len(acc_uniques) >= 5
+        currencies = econ.get_currencies_by_category("currency", league=DEFAULT_LEAGUE)
+        assert {"Exalted Orb", "Divine Orb", "Chaos Orb"} <= {q.name for q in currencies}
+        accessories = econ.get_uniques_by_category("accessory", league=DEFAULT_LEAGUE, per_page=30)
+        assert len(accessories) <= 30
+        assert all(q.category == "accessory" and q.exalted > 0 for q in accessories)
 
         div_hist = econ.get_item_history("divine", league=DEFAULT_LEAGUE, log_count=24)
         assert len(div_hist) >= 2
@@ -1184,9 +1169,11 @@ def test_live_economy_service_forbidden_rites(tmp_path: Path) -> None:
         assert len(pair_hist) >= 1
 
         opps = econ.scan_market_opportunities(DEFAULT_LEAGUE, min_volume_divine=5.0, limit=15)
-        assert len(opps) >= 3
+        assert 0 < len(opps) <= 15
+        assert all(opp.exalted > 0 for opp in opps)
 
 
+@pytest.mark.live
 def test_live_trade2_client_search_fetch_and_exchange(tmp_path: Path) -> None:
     with (
         EconomyService(cache_dir=tmp_path, ninja_exchange_types=("Currency",)) as econ,
@@ -1211,9 +1198,11 @@ def test_live_trade2_client_search_fetch_and_exchange(tmp_path: Path) -> None:
         assert isinstance(pc, PriceCheckResult)
         assert pc.total_matches > 0
         assert pc.query_id
+        from urllib.parse import quote
+
         assert (
             pc.trade_url
-            == f"https://www.pathofexile.com/trade2/search/poe2/Forbidden%20Rites/{pc.query_id}"
+            == f"https://www.pathofexile.com/trade2/search/poe2/{quote(DEFAULT_LEAGUE)}/{pc.query_id}"
         )
         assert len(pc.listings) >= 1
         assert pc.estimated_exalted is not None and pc.estimated_exalted > 0
@@ -1281,7 +1270,10 @@ def test_price_check_challenge_opens_existing_trade_results() -> None:
     try:
         with pytest.raises(BrowserVerificationRequired) as error:
             Trade2Client(http_client=client).price_check({"type": "Amulet"}, league="Standard")
-        assert error.value.browser_url == "https://www.pathofexile.com/trade2/search/poe2/Standard/result42"
+        assert (
+            error.value.browser_url
+            == "https://www.pathofexile.com/trade2/search/poe2/Standard/result42"
+        )
     finally:
         client.close()
 
@@ -1296,7 +1288,7 @@ async def test_html_cloudflare_challenge_detected_and_stale_cache_preserved(
 
     from poe2brain.cli import app
     from poe2brain.http import BrowserVerificationRequired, aget_cached_json, get_cached_json
-    from poe2brain.mcp_server import format_domain_error
+    from poe2brain.mcp.common import format_domain_error
 
     html_challenge = (
         "<!doctype html><html><head><title>Just a moment...</title></head>"
@@ -1475,3 +1467,353 @@ def test_single_securable_listing_defends_against_whisper_lowballs_and_gold_fee(
         assert whisper_only.recommended_market_value_exalted == whisper_only.estimated_exalted
     finally:
         client.close()
+
+
+def test_economy_bosses_drop_tables_warnings_and_ev_math() -> None:
+    from poe2brain.models.trade import CurrencyQuote
+    from poe2brain.trade import economy_bosses, economy_sources
+
+    assert len(economy_bosses.ENDGAME_BOSS_SPECS) == 7
+    assert (
+        economy_bosses.drop_pricing_note("Prism of Belief", is_variable_roll=True)
+        == economy_bosses.VARIABLE_ROLL_FLOOR_WARNING
+    )
+    assert (
+        economy_bosses.drop_pricing_note("Temporalis", is_variable_roll=False)
+        == economy_bosses.TEMPORALIS_NO_HIT_NOTE
+    )
+    assert (
+        economy_bosses.drop_pricing_note("Sacred Flame", is_variable_roll=False)
+        == economy_bosses.STANDARD_UNIQUE_QUOTE_NOTE
+    )
+
+    prices_ex: dict[str, float] = {
+        "Djinn Barya": 50.0,
+        "Against the Darkness": 1000.0,
+        "Temporalis": 250000.0,
+        "Breachstone": 200.0,
+        "Controlled Metamorphosis": 900.0,
+        "Hand of Wisdom and Action": 1800.0,
+    }
+
+    def _fake_price(name: str) -> CurrencyQuote | None:
+        val = prices_ex.get(name)
+        if val is None:
+            return None
+        return CurrencyQuote(
+            id=economy_sources.normalize_market_slug(name),
+            name=name,
+            category="unique",
+            league="Forbidden Rites",
+            exalted=val,
+            divine=val / 450.0,
+            source="test",
+        )
+
+    rep = economy_bosses.calculate_boss_ev(
+        "Forbidden Rites",
+        divine_exalted=450.0,
+        get_price_fn=_fake_price,
+    )
+    assert rep["league"] == "Forbidden Rites"
+    assert rep["divine_exalted"] == 450.0
+    by_id = {e["id"]: e for e in rep["encounters"]}
+
+    sekhema = by_id["sekhema_zarokh"]
+    assert sekhema["top_standard_drop"] == "Against the Darkness"
+    assert sekhema["jackpot_to_ticket_ratio"] == 20.0
+    notes = {d["name"]: d["pricing_note"] for d in sekhema["chase_drops"]}
+    assert notes["Against the Darkness"] == economy_bosses.VARIABLE_ROLL_FLOOR_WARNING
+    assert notes["Temporalis"] == economy_bosses.TEMPORALIS_NO_HIT_NOTE
+
+    filtered = economy_bosses.calculate_boss_ev(
+        "Forbidden Rites",
+        divine_exalted=450.0,
+        get_price_fn=_fake_price,
+        encounter="breach",
+    )
+    assert [e["id"] for e in filtered["encounters"]] == ["xesht_breach"]
+    assert filtered["encounters"][0]["jackpot_to_ticket_ratio"] == 9.0
+
+
+def test_economy_sources_reliquary_disambiguation_and_sanitization() -> None:
+    import pytest
+
+    from poe2brain.models.trade import CurrencyQuote
+    from poe2brain.trade import economy_sources
+
+    with pytest.raises(ValueError, match="stash"):
+        economy_sources.build_ninja_url(
+            "https://poe.ninja/poe2/api", "/economy/stash/current/currency/overview"
+        )
+
+    snap = economy_sources._build_league_snapshot(
+        league="Forbidden Rites",
+        fetched_at=1000.0,
+        scout_refs=[
+            {"ApiId": "exalted", "RelativePrice": 1.0},
+            {"ApiId": "chaos", "RelativePrice": 36.0},
+            {"ApiId": "divine", "RelativePrice": 450.0},
+        ],
+        scout_items=[
+            {
+                "ItemId": 1,
+                "CategoryApiId": "jewel",
+                "ApiId": None,
+                "Name": "Against the Darkness",
+                "Type": "Time-Lost Diamond",
+                "Text": "Against the Darkness Time-Lost Diamond",
+                "CurrentPrice": 1800.0,
+            },
+            {
+                "ItemId": 2,
+                "CategoryApiId": "vaultkeys",
+                "ApiId": "against-the-darkness",
+                "Name": None,
+                "Text": "Zarokh's Reliquary Key: Against the Darkness",
+                "CurrentPrice": 90000.0,
+            },
+            {
+                "ItemId": 3,
+                "CategoryApiId": "currency",
+                "ApiId": "transmutation-shard",
+                "Text": "Transmutation Shard",
+                "CurrentPrice": 500.0,
+            },
+        ],
+        ninja_payloads={
+            "Currency": {
+                "core": {"primary": "divine", "rates": {"exalted": 450.0, "chaos": 12.5}},
+                "lines": [
+                    {"id": "divine", "primaryValue": 1.0, "volumePrimaryValue": 1000.0},
+                    {"id": "chaos", "primaryValue": 0.08, "volumePrimaryValue": 500.0},
+                    {
+                        "id": "prismatic-alloy",
+                        "primaryValue": 0.02 / 450.0,
+                        "volumePrimaryValue": 0.01,
+                    },
+                ],
+                "items": [
+                    {"id": "divine", "name": "Divine Orb"},
+                    {"id": "chaos", "name": "Chaos Orb"},
+                    {"id": "prismatic-alloy", "name": "Prismatic Alloy"},
+                ],
+            }
+        },
+    )
+
+    assert snap.entries_by_id["against-the-darkness"].category == "jewel"
+    assert snap.entries_by_id["against-the-darkness"].quote is not None
+    assert snap.entries_by_id["against-the-darkness"].quote.exalted == pytest.approx(1800.0)
+    assert snap.entries_by_id["transmutation-shard"].quote is None
+
+    bulk = economy_sources.sanitize_bulk_crafting_prices(snap)
+    assert bulk["prismatic-alloy"] is not None
+    assert bulk["prismatic-alloy"].exalted == pytest.approx(0.06 * 450.0)
+    assert bulk["recombinator"] is None
+
+    anomalies: list[str] = []
+    sanitized = economy_sources.sanitize_crafting_quotes(
+        {
+            "omen-of-whittling": CurrencyQuote(
+                id="omen-of-whittling",
+                name="Omen of Whittling",
+                category="ritual",
+                exalted=0.5,
+                volume_primary=0.01,
+            ),
+        },
+        anomalies=anomalies,
+        include_required_slugs=False,
+    )
+    # Thin quotes are never re-anchored to a frozen hand-typed table.
+    assert sanitized["omen-of-whittling"] is not None
+    assert sanitized["omen-of-whittling"].exalted == pytest.approx(0.5)
+    assert anomalies == []
+
+    exported = economy_sources.export_snapshot_dict(snap, updated_at="2026-12-03T00:00:00Z")
+    restored = economy_sources.load_snapshot_from_dict(exported, fetched_at=2000.0)
+    assert restored.rates.divine_exalted == pytest.approx(450.0)
+    assert restored.updated_at == "2026-12-03T00:00:00Z"
+    assert exported["crafting_prices_ex"]["Prismatic Alloy"] == pytest.approx(0.06 * 450.0)
+    assert restored.entries_by_id["against-the-darkness"].quote is not None
+
+
+def test_monkeypatch_compatibility_on_economy_module_and_service(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+
+    import httpx
+    import pytest
+
+    from poe2brain.http import Poe2HttpClient
+    from poe2brain.models.trade import CurrencyQuote
+    from poe2brain.trade import economy
+
+    calls: list[str] = []
+
+    def fake_get_cached_json(url: str, **_: Any) -> Any:
+        calls.append(url)
+        if url.endswith("/poe2/Leagues"):
+            return [
+                {
+                    "Value": "Forbidden Rites",
+                    "ShortName": "forbiddenrites",
+                    "IsCurrent": True,
+                    "DivinePrice": 420.0,
+                    "ChaosDivinePrice": 12.0,
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(economy, "get_cached_json", fake_get_cached_json)
+
+    http = Poe2HttpClient(sync_transport=httpx.MockTransport(lambda req: httpx.Response(500)))
+    with economy.EconomyService(
+        http_client=http,
+        cache_dir=tmp_path,
+        ninja_exchange_types=(),
+    ) as econ:
+        leagues = econ.list_leagues()
+        assert len(leagues) == 1
+        assert leagues[0].divine_exalted == pytest.approx(420.0)
+        assert any(u.endswith("/poe2/Leagues") for u in calls)
+
+        monkeypatch.setattr(
+            econ,
+            "get_reference_rates",
+            lambda league, force_refresh=False: economy.ReferenceRates(
+                league=league,
+                chaos_exalted=40.0,
+                divine_exalted=500.0,
+                chaos_per_divine=12.5,
+                rates_in_exalted={"exalted": 1.0, "chaos": 40.0, "divine": 500.0},
+            ),
+        )
+        monkeypatch.setattr(
+            econ,
+            "get_price",
+            lambda q, league="Forbidden Rites", force_refresh=False: CurrencyQuote(
+                id=economy.normalize_market_slug(q),
+                name=q,
+                category="currency",
+                league=league,
+                exalted=100.0 if "Breachstone" in q else 2500.0,
+                divine=0.2 if "Breachstone" in q else 5.0,
+                source="monkeypatch",
+            ),
+        )
+        boss_rep = econ.compare_boss_ev("Forbidden Rites", encounter="xesht_breach")
+        assert boss_rep["divine_exalted"] == 500.0
+        assert boss_rep["encounters"][0]["entry_cost_exalted"] == 100.0
+        assert boss_rep["encounters"][0]["jackpot_to_ticket_ratio"] == 25.0
+
+        sentinel_snap = economy._LeagueSnapshot(
+            fetched_at=123.0,
+            rates=economy.ReferenceRates(
+                league="Forbidden Rites",
+                chaos_exalted=30.0,
+                divine_exalted=300.0,
+                chaos_per_divine=10.0,
+                rates_in_exalted={"exalted": 1.0, "chaos": 30.0, "divine": 300.0},
+            ),
+            entries_by_id={},
+            alias_to_id={},
+        )
+        monkeypatch.setattr(economy, "_build_league_snapshot", lambda **_: sentinel_snap)
+        monkeypatch.setattr(
+            economy,
+            "fetch_live_source_payloads",
+            lambda **_: ([], [], {}, {}),
+        )
+        assert econ._ensure_snapshot("Forbidden Rites", force_refresh=True) is sentinel_snap
+    http.close()
+
+
+def test_fuzzy_price_lookup_tolerates_typos_but_never_swaps_items(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from poe2brain.models.trade import CurrencyQuote
+
+    def _entry(entry_id: str, name: str, exalted: float) -> SimpleNamespace:
+        quote = CurrencyQuote(id=entry_id, name=name, category="abyss", exalted=exalted)
+        return SimpleNamespace(
+            id=entry_id, name=name, category="abyss", base_type=None, quote=quote, volume_divine=1.0
+        )
+
+    snap = SimpleNamespace(
+        entries_by_id={
+            "preserved-rib": _entry("preserved-rib", "Preserved Rib", 10.0),
+            "exalted": _entry("exalted", "Exalted Orb", 1.0),
+        }
+    )
+    econ = EconomyService(cache_dir=tmp_path)
+    econ._ensure_snapshot = lambda *_a, **_k: snap  # type: ignore[method-assign]
+    try:
+        assert econ.search_prices("Preserved Vertebrae", "Forbidden Rites", category="abyss") == []
+        typo = econ.search_prices("Exalted Ord", "Forbidden Rites", category="abyss")
+        assert typo and typo[0].id == "exalted"
+    finally:
+        econ.close()
+
+
+def test_missing_reference_rates_stay_unpriced(tmp_path: Path) -> None:
+    from poe2brain.trade.economy_sources import (
+        _build_league_snapshot,
+        export_snapshot_dict,
+        load_snapshot_from_dict,
+    )
+
+    snap = _build_league_snapshot(
+        league=DEFAULT_LEAGUE, fetched_at=100, scout_refs=[], scout_items=[], ninja_payloads={}
+    )
+    restored = load_snapshot_from_dict(export_snapshot_dict(snap), fetched_at=100)
+    with EconomyService(cache_dir=tmp_path, now_fn=lambda: 100) as econ:
+        econ._snapshots[DEFAULT_LEAGUE] = restored
+        rates = econ.get_reference_rates()
+        assert rates.divine_exalted is rates.chaos_exalted is rates.chaos_per_divine is None
+        for currency in ("Divine Orb", "d", "Chaos Orb", "c"):
+            assert econ.convert_to_exalted(2, currency) is None
+        assert econ.convert_to_exalted(2, "ex") == 2
+        prices = econ.get_crafting_price_snapshot().prices_ex
+        assert prices["Exalted Orb"] == 1.0
+        assert "Divine Orb" not in prices and "Chaos Orb" not in prices
+        summary = econ.get_category_market_summary(["currency"])
+        assert summary["median_liquid_divine"] is None
+        assert summary["top_liquid_items"][0]["divine"] is None
+
+
+def test_sample_age_is_distinct_from_cache_expiration(tmp_path: Path) -> None:
+    from poe2brain.trade.economy_sources import _build_league_snapshot
+
+    snap = _build_league_snapshot(
+        league=DEFAULT_LEAGUE, fetched_at=3600, scout_refs=[], scout_items=[], ninja_payloads={}
+    )
+    snap.updated_at = "1970-01-01T00:00:00Z"
+    with EconomyService(cache_dir=tmp_path, now_fn=lambda: 3610, ttl_seconds=60) as econ:
+        econ._snapshots[DEFAULT_LEAGUE] = snap
+        info = econ.get_snapshot_freshness()
+        assert info["fetched_at"] == "1970-01-01T01:00:00Z"
+        assert info["data_age_seconds"] == 3610
+        assert info["stale"] is True
+        assert econ.get_reference_rates() is snap.rates
+
+
+def test_even_category_median_and_partial_reference_rates(tmp_path: Path) -> None:
+    from poe2brain.trade.economy_sources import _build_league_snapshot
+
+    snap = _build_league_snapshot(
+        league=DEFAULT_LEAGUE,
+        fetched_at=100,
+        scout_refs=[{"ApiId": "divine", "RelativePrice": 50}],
+        scout_items=[
+            {"Text": "First", "CategoryApiId": "runes", "CurrentPrice": 50},
+            {"Text": "Second", "CategoryApiId": "runes", "CurrentPrice": 150},
+        ],
+        ninja_payloads={},
+    )
+    with EconomyService(cache_dir=tmp_path, now_fn=lambda: 100) as econ:
+        econ._snapshots[DEFAULT_LEAGUE] = snap
+        assert snap.rates.chaos_exalted is snap.rates.chaos_per_divine is None
+        assert econ.get_category_market_summary(["runes"])["median_liquid_divine"] == 2.0

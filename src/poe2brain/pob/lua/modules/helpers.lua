@@ -223,6 +223,8 @@ return function(ctx)
 		["Weapon 2"] = "Hallowed Focus",
 		["Weapon 1 Swap"] = "Attuned Wand",
 		["Weapon 2 Swap"] = "Hallowed Focus",
+		["Weapon 1 Set 3"] = "Attuned Wand",
+		["Weapon 2 Set 3"] = "Hallowed Focus",
 		["Helmet"] = "Twig Circlet",
 		["Body Armour"] = "Hexer's Robe",
 		["Gloves"] = "Torn Gloves",
@@ -237,6 +239,9 @@ return function(ctx)
 		["Charm 1"] = "Thawing Charm",
 		["Charm 2"] = "Staunching Charm",
 		["Charm 3"] = "Grounding Charm",
+		["Charm 4"] = "Ruby Charm",
+		["Charm 5"] = "Sapphire Charm",
+		["Charm 6"] = "Topaz Charm",
 	}
 
 	local function closeAllPopups()
@@ -356,12 +361,18 @@ return function(ctx)
 			node.attrib = {
 				sourceSocketGroup = self.sourceSocketGroup and tostring(self.sourceSocketGroup) or nil,
 				confirmed = self.confirmed and "true" or nil,
+				preserveQuestRewards = self.preserveQuestRewards and "true" or nil,
 				unresolvedEquipment = joinPipeList(self.unresolvedEquipment),
+				unresolvedSkills = joinPipeList(self.unresolvedSkills),
 				unplacedChakraRunes = joinPipeList(self.unplacedChakraRunes),
 				ambiguousGrantedSkills = joinPipeList(self.ambiguousGrantedSkills),
+				unmodeled10Elements = joinPipeList(self.unmodeled10Elements),
+				renamedGems10 = joinPipeList(self.renamedGems10),
 			}
 		end
-		if cur.sourceSocketGroup or cur.confirmed or cur.unresolvedEquipment or cur.unplacedChakraRunes or cur.ambiguousGrantedSkills then
+		if cur.sourceSocketGroup or cur.confirmed or cur.preserveQuestRewards
+			or cur.unresolvedEquipment or cur.unresolvedSkills or cur.unplacedChakraRunes or cur.ambiguousGrantedSkills
+			or cur.unmodeled10Elements or cur.renamedGems10 then
 			build.savers.Poe2Brain = cur
 		else
 			build.savers.Poe2Brain = nil
@@ -375,36 +386,50 @@ return function(ctx)
 	local function loadEngineFromXML(xmlText, buildName)
 		local mainObj = ctx.mainObj
 		teardownActiveBuild()
+		if __mainObject__ then __mainObject__.promptMsg = nil end
 		mainObj:SetMode("BUILD", false, buildName or "Imported Build", xmlText)
 		runCallback("OnFrame")
+		if __mainObject__ and __mainObject__.promptMsg then
+			local errMsg = tostring(__mainObject__.promptMsg)
+			__mainObject__.promptMsg = nil
+			error(errMsg, 0)
+		end
 		closeAllPopups()
 		local build = mainObj.modes["BUILD"]
 		ctx.build = build
 		build.viewMode = "NOTES"
+		if ctx.applyQuestInputs(build.configTab.input, true) then refreshBuild() end
 		local remap = ctx.bindImportedGrantedSkills()
-		local savedGroup, sourceGroup, confirmed, unresolvedEq, unplacedChakra, ambiguousGrants
+		local unmodeled, renamed
+		local sourceGroup, confirmed, unresolvedEq, unresolvedSk, unplacedChakra, ambiguousGrants, preserveQuestRewards
 		for _, node in ipairs(build.xmlSectionList) do
-			if node.elem == "Build" then
-				savedGroup = tonumber(node.attrib.mainSkillIndex) or tonumber(node.attrib.mainSocketGroup)
-			elseif node.elem == "Poe2Brain" then
+			if node.elem == "Poe2Brain" then
 				sourceGroup = tonumber(node.attrib.sourceSocketGroup)
 				confirmed = node.attrib.confirmed == "true"
+				preserveQuestRewards = node.attrib.preserveQuestRewards == "true"
 				unresolvedEq = splitPipeList(node.attrib.unresolvedEquipment)
+				unresolvedSk = splitPipeList(node.attrib.unresolvedSkills)
 				unplacedChakra = splitPipeList(node.attrib.unplacedChakraRunes)
 				ambiguousGrants = splitPipeList(node.attrib.ambiguousGrantedSkills)
+				unmodeled = splitPipeList(node.attrib.unmodeled10Elements)
+				renamed = splitPipeList(node.attrib.renamedGems10)
 			end
 		end
-		sourceGroup = sourceGroup or savedGroup
+		-- PoB has already remapped the saved index when it merged grant groups.
 		if remap and sourceGroup then sourceGroup = remap[sourceGroup] end
 		local keepSource = (sourceGroup and (confirmed or sourceGroup ~= build.mainSocketGroup)) and sourceGroup or nil
-		if keepSource or unresolvedEq or unplacedChakra or ambiguousGrants then
+		if keepSource or unresolvedEq or unresolvedSk or unplacedChakra or ambiguousGrants or preserveQuestRewards or unmodeled or renamed then
 			local cur = build.savers.Poe2Brain or {}
-			setPoe2BrainMeta({
+			ctx.setPoe2BrainMeta({
 				sourceSocketGroup = keepSource,
 				confirmed = confirmed or nil,
+				preserveQuestRewards = preserveQuestRewards,
 				unresolvedEquipment = unresolvedEq or cur.unresolvedEquipment,
+				unresolvedSkills = unresolvedSk or cur.unresolvedSkills,
 				unplacedChakraRunes = unplacedChakra or cur.unplacedChakraRunes,
 				ambiguousGrantedSkills = ambiguousGrants or cur.ambiguousGrantedSkills,
+				unmodeled10Elements = unmodeled or cur.unmodeled10Elements,
+				renamedGems10 = renamed or cur.renamedGems10,
 			})
 		end
 		collectgarbage("collect")
@@ -462,10 +487,9 @@ return function(ctx)
 			return slots[slotName]
 		end
 		local targetXml = getSlotXml(slots[slotName])
-		loadEngineFromXML(targetXml, slotName)
+		ctx.loadEngineFromXML(targetXml, slotName)
 		targetXml = nil
 		ctx.activeSlot = slotName
-		collectgarbage("collect")
 		return slots[slotName]
 	end
 
@@ -579,6 +603,65 @@ return function(ctx)
 		return lvl, qual
 	end
 
+	local function parseWeaponSetSegment(seg)
+		local trimmed = type(seg) == "string" and seg:match("^%s*(.-)%s*$") or ""
+		if trimmed == "" then
+			return nil, nil, nil
+		end
+		if trimmed == "both" then
+			return true, true, nil
+		end
+		local multi = trimmed:match("^weapon%s+sets?%s+([123i/%s,&]+)$")
+		if multi then
+			local s1, s2, s3 = false, false, false
+			local tokens = multi:gsub("[/,&]+", " ")
+			for tok in tokens:gmatch("%S+") do
+				if tok == "iii" or tok == "3" then
+					s3 = true
+				elseif tok == "ii" or tok == "2" then
+					s2 = true
+				elseif tok == "i" or tok == "1" then
+					s1 = true
+				end
+			end
+			if s1 or s2 or s3 then
+				return s1, s2, s3
+			end
+		end
+		return nil, nil, nil
+	end
+
+	local function parseAdditionalTextWeaponSets(text, explicitWeaponSet)
+		if explicitWeaponSet ~= nil then
+			local wsNum = tonumber(explicitWeaponSet)
+			if wsNum == 1 then
+				return true, false, false
+			elseif wsNum == 2 then
+				return false, true, false
+			elseif wsNum == 3 then
+				return false, false, true
+			end
+		end
+		if type(text) ~= "string" or text == "" then
+			return nil, nil, nil
+		end
+		local low = text:lower()
+		-- Prefer the trailing `| ...` metadata segment over earlier author-note prose.
+		local tail = low:match("|%s*([^|]+)%s*$")
+		if tail then
+			local s1, s2, s3 = parseWeaponSetSegment(tail)
+			if s1 ~= nil or s2 ~= nil or s3 ~= nil then
+				return s1, s2, s3
+			end
+		end
+		-- Next check if the entire string is a standalone weapon-set annotation.
+		local s1, s2, s3 = parseWeaponSetSegment(low)
+		if s1 ~= nil or s2 ~= nil or s3 ~= nil then
+			return s1, s2, s3
+		end
+		return nil, nil, nil
+	end
+
 	local function reconstructItemRawFromBuildNote(noteText)
 		if type(noteText) ~= "string" or noteText == "" then
 			return nil
@@ -591,12 +674,12 @@ return function(ctx)
 		local rarity = "RARE"
 		local firstTag = noteText:match("^<([^>]+)>")
 		if firstTag then
-			local low = firstTag:lower()
+			local low = firstTag:lower():gsub("%s+", "")
 			if low:find("unique") or low:find("af6025") or low:find("175,96,37") then
 				rarity = "UNIQUE"
 			elseif low:find("magic") or low:find("8888ff") or low:find("136,136,255") then
 				rarity = "MAGIC"
-			elseif low:find("normal") or low:find("c8c8c8") then
+			elseif low:find("normal") or low:find("c8c8c8") or low:find("200,200,200") then
 				rarity = "NORMAL"
 			end
 		end
@@ -622,11 +705,33 @@ return function(ctx)
 			return nil
 		end
 		-- Check whether line 1 or line 2 is a known PoE2 base item
+		local baseTable = ctx.build.data.itemBasesByName or ctx.build.data.itemBases
 		local baseIdx = nil
 		for i = 1, math.min(3, #lines) do
-			if ctx.build.data.itemBases[lines[i]] then
+			if (ctx.build.data.itemBasesByName and ctx.build.data.itemBasesByName[lines[i]])
+				or (ctx.build.data.itemBases and ctx.build.data.itemBases[lines[i]]) then
 				baseIdx = i
 				break
+			end
+		end
+		if not baseIdx and baseTable then
+			-- Magic items (including Flasks and Charms) carry Prefix + BaseType + Suffix on line 1.
+			local line1 = lines[1]
+			local bestLen = 0
+			for bName in pairs(baseTable) do
+				if type(bName) == "string" and #bName > bestLen and #bName <= #line1 then
+					local s, e = line1:find(bName, 1, true)
+					if s then
+						local leftOk = (s == 1) or line1:sub(s - 1, s - 1):match("%s")
+						local rightOk = (e == #line1) or line1:sub(e + 1, e + 1):match("%s")
+						if leftOk and rightOk then
+							bestLen = #bName
+						end
+					end
+				end
+			end
+			if bestLen > 0 then
+				baseIdx = 1
 			end
 		end
 		if not baseIdx then
@@ -714,14 +819,55 @@ return function(ctx)
 		end
 	end
 
+	local CAMPAIGN_DONE_LEVEL = 65
+	local function claimFixedCampaignQuests(planning)
+		local build = ctx.build
+		if not planning and build.characterLevel < CAMPAIGN_DONE_LEVEL then return end
+
+		-- A partial selection records player progress. Only repair fully unchecked exports.
+		local quests = ctx.extractQuestRewardsInfo()
+		local fixed = {}
+		for _, q in ipairs(quests) do
+			if q.kind == "fixed" and not q.key:lower():find("qimah", 1, true) then
+				if q.selected then return end
+				fixed[#fixed + 1] = q
+			end
+		end
+		if #fixed == 0 then return end
+
+		local config = build.configTab
+		local rewards = {}
+		for i, q in ipairs(fixed) do
+			config.input[q.key] = true
+			rewards[i] = q.reward
+		end
+		ctx.applyQuestInputs(config.input)
+		config:BuildModList()
+		if planning then return end
+		refreshBuild()
+		config.campaignRewardWarning = string.format(
+			"Enabled %d fixed campaign quest rewards left unselected in the export "
+			.. "(level >= %d implies a finished campaign): %s. Choice rewards were left unchanged.",
+			#fixed, CAMPAIGN_DONE_LEVEL, table.concat(rewards, ", "))
+	end
+
 	local function replaceSlotBuild(slotName, loadBuild, errorPrefix, syncTag)
 		local previousXml, previousName = saveEngineToXML(), ctx.build.buildName
-		local ok, importedXml = pcall(function()
+		local previousWarning = ctx.build.configTab.campaignRewardWarning
+		local ok, importedXml, character, stats = pcall(function()
 			loadBuild()
-			return saveEngineToXML()
+			local meta = ctx.build.savers.Poe2Brain
+			if not (meta and meta.preserveQuestRewards) then
+				claimFixedCampaignQuests()
+				-- Replays must preserve subsequent edits, including clearing every reward.
+				ctx.setPoe2BrainMeta({ preserveQuestRewards = true })
+			end
+			return saveEngineToXML(), ctx.extractCharacterInfo(), ctx.extractStatsTable()
 		end)
 		if not ok then
-			loadEngineFromXML(previousXml, previousName)
+			ctx.loadEngineFromXML(previousXml, previousName)
+			-- The warning belongs to this import and is deliberately absent from exported XML.
+			ctx.build.configTab.campaignRewardWarning = previousWarning
 			error(errorPrefix .. ": " .. tostring(importedXml), 0)
 		end
 		local slots = ctx.slots
@@ -751,13 +897,45 @@ return function(ctx)
 		end
 		ctx.activeSlot = slotName
 		setSlotXml(entry, importedXml, syncTag)
-		collectgarbage("collect")
 		return {
 			slot = slotName,
 			rev = entry.rev,
-			character = ctx.extractCharacterInfo(),
-			stats = ctx.extractStatsTable(),
+			character = character,
+			stats = stats,
 		}
+	end
+
+	local function weaponSlotForSet(slot, number)
+		local hand = slot:match("^Weapon [12]")
+		if not hand then return slot end
+		return hand .. (number == 2 and " Swap" or number == 3 and " Set 3" or "")
+	end
+
+	-- An item ID shared across sets represents one physical weapon, even when
+	-- the selected skill uses a different set from the one shown in Items.
+	function ctx.sharedWeaponSlots(slot)
+		local slots = ctx.build.itemsTab.slots
+		local result = { slot }
+		local id = slots[slot].selItemId
+		if id and id ~= 0 and slot:match("^Weapon [12]") then
+			for set = 1, ctx.getWeaponSetCount(ctx.build) do
+				local other = weaponSlotForSet(slot, set)
+				if other ~= slot and slots[other] and slots[other].selItemId == id then
+					result[#result + 1] = other
+				end
+			end
+		end
+		return result
+	end
+
+	function ctx.activeSharedWeaponSlot(slot)
+		if not ctx.slotWeaponSetNumber(slot) or not ctx.build.itemsTab.slots[slot] then return slot end
+		for _, other in ipairs(ctx.sharedWeaponSlots(slot)) do
+			if ctx.slotWeaponSetNumber(other) == ctx.build.calcsTab.mainEnv.weaponSet then
+				return other
+			end
+		end
+		return slot
 	end
 
 	local function resolveCompatibleSlot(item, explicitSlot)
@@ -770,7 +948,7 @@ return function(ctx)
 		end
 		local okP, primary = pcall(function() return item:GetPrimarySlot() end)
 		if okP and primary and build.itemsTab.slots[primary] then
-			return primary
+			return weaponSlotForSet(primary, build.calcsTab.mainEnv.weaponSet)
 		end
 		for _, slotCtrl in ipairs(build.itemsTab.orderedSlots or {}) do
 			if build.itemsTab:IsItemValidForSlot(item, slotCtrl.slotName) then
@@ -780,7 +958,66 @@ return function(ctx)
 		error("Could not auto-detect compatible slot for item base '" .. tostring(item.baseName) .. "'", 0)
 	end
 
+	local function getWeaponSetCount(build)
+		local itemsTab = build and build.itemsTab
+		if itemsTab and type(itemsTab.GetWeaponSetCount) == "function" then
+			local ok, cnt = pcall(itemsTab.GetWeaponSetCount, itemsTab)
+			if ok and type(cnt) == "number" and cnt >= 2 then
+				return cnt
+			end
+		end
+		return 2
+	end
+
+	local function getActiveWeaponSet(build)
+		local itemSet = build and build.itemsTab and build.itemsTab.activeItemSet
+		if type(itemSet) ~= "table" then
+			return 1
+		end
+		if type(itemSet.weaponSet) == "number" then
+			return itemSet.weaponSet
+		end
+		return itemSet.useSecondWeaponSet and 2 or 1
+	end
+
+	local function setActiveWeaponSet(build, weaponSet)
+		local itemSet = build and build.itemsTab and build.itemsTab.activeItemSet
+		if type(itemSet) ~= "table" then
+			return
+		end
+		local ws = tonumber(weaponSet) or 1
+		if type(itemSet.weaponSet) == "number" or (build.itemsTab and type(build.itemsTab.GetWeaponSetCount) == "function") then
+			itemSet.weaponSet = ws
+		else
+			itemSet.useSecondWeaponSet = (ws == 2)
+		end
+	end
+
+	local function slotWeaponSetNumber(slotName)
+		local s = tostring(slotName or "")
+		if s:match("^Weapon [12] Set 3") then
+			return 3
+		end
+		if s:match("^Weapon [12] Swap") then
+			return 2
+		end
+		if s == "Weapon 1" or s == "Weapon 2" or s:match("^Weapon [12] ") then
+			return 1
+		end
+		return nil
+	end
+
+	local function isInactiveWeaponSlot(slotName, activeSet)
+		local ws = slotWeaponSetNumber(slotName)
+		return ws ~= nil and ws ~= (tonumber(activeSet) or 1)
+	end
+
 	ctx.jsonObj = jsonObj
+	ctx.getWeaponSetCount = getWeaponSetCount
+	ctx.getActiveWeaponSet = getActiveWeaponSet
+	ctx.setActiveWeaponSet = setActiveWeaponSet
+	ctx.slotWeaponSetNumber = slotWeaponSetNumber
+	ctx.isInactiveWeaponSlot = isInactiveWeaponSlot
 	ctx.writeFrame = writeFrame
 	ctx.zlib = zlib
 	ctx.zlibVer = zlibVer
@@ -790,9 +1027,64 @@ return function(ctx)
 	ctx.minElementalMaxHit = minElementalMaxHit
 	ctx.actorDpsStat = actorDpsStat
 	ctx.stripPobColorCodes = stripPobColorCodes
+	local function indexUniqueTemplates(uniquesTable)
+		-- Index PoB's raw templates deterministically by canonical sorted (title, baseName)
+		-- composite key so same-name uniques on different bases never overwrite each other
+		-- in Lua hash order, while preserving a deterministic single-key title fallback.
+		ctx.uniqueText = {}
+		ctx.uniqueTextByComposite = {}
+		if type(uniquesTable) ~= "table" then
+			return
+		end
+		local collectedUniques = {}
+		for _, group in pairs(uniquesTable) do
+			if type(group) == "table" then
+				for _, raw in pairs(group) do
+					if type(raw) == "string" then
+						local title, baseName = nil, nil
+						for line in raw:gmatch("[^\r\n]+") do
+							local trimmed = line:match("^%s*(.-)%s*$")
+							if trimmed ~= "" then
+								if not title then
+									title = trimmed
+								else
+									baseName = trimmed
+									break
+								end
+							end
+						end
+						if title then
+							collectedUniques[#collectedUniques + 1] = {
+								title = title,
+								baseName = baseName or "",
+								raw = raw,
+							}
+						end
+					end
+				end
+			end
+		end
+		table.sort(collectedUniques, function(a, b)
+			if a.title ~= b.title then return a.title < b.title end
+			if a.baseName ~= b.baseName then return a.baseName < b.baseName end
+			return a.raw < b.raw
+		end)
+		for _, entry in ipairs(collectedUniques) do
+			local compKey = entry.title .. "|" .. entry.baseName
+			if ctx.uniqueTextByComposite[compKey] == nil then
+				ctx.uniqueTextByComposite[compKey] = entry.raw
+			end
+			if entry.baseName ~= "" and ctx.uniqueText[compKey] == nil then
+				ctx.uniqueText[compKey] = entry.raw
+			end
+			if ctx.uniqueText[entry.title] == nil then
+				ctx.uniqueText[entry.title] = entry.raw
+			end
+		end
+	end
+
+	ctx.indexUniqueTemplates = indexUniqueTemplates
 	ctx.padBase64 = padBase64
-	ctx.splitPipeList = splitPipeList
-	ctx.joinPipeList = joinPipeList
 	ctx.getTradeStatTextMap = getTradeStatTextMap
 	ctx.DEFAULT_SLOT_BASES = DEFAULT_SLOT_BASES
 	ctx.closeAllPopups = closeAllPopups
@@ -817,8 +1109,10 @@ return function(ctx)
 	ctx.buildStringIdMap = buildStringIdMap
 	ctx.findGemDataByIdentifier = findGemDataByIdentifier
 	ctx.parseAdditionalTextLevelQuality = parseAdditionalTextLevelQuality
+	ctx.parseAdditionalTextWeaponSets = parseAdditionalTextWeaponSets
 	ctx.reconstructItemRawFromBuildNote = reconstructItemRawFromBuildNote
 	ctx.applyCharacterOptions = applyCharacterOptions
+	ctx.claimFixedCampaignQuests = claimFixedCampaignQuests
 	ctx.replaceSlotBuild = replaceSlotBuild
 	ctx.resolveCompatibleSlot = resolveCompatibleSlot
 end

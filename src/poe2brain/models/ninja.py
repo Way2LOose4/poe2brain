@@ -114,8 +114,11 @@ class NinjaBuildEntry(Poe2Model):
     corpus_skill_count: int | None = None
     mobility_tags: list[str] = Field(default_factory=list)
     t0_chase_uniques: list[str] = Field(default_factory=list)
+    sheet_dps_unreliable: bool = False
+    unmodeled_combo_factors: list[str] = Field(default_factory=list)
     sleeper_score: float | None = None
     ninja_url: str
+    character_url: str = ""
     source: str = "build_index"
     live_refreshed: bool = False
     pob_code: str | None = None
@@ -125,6 +128,12 @@ class NinjaBuildSearchReport(Poe2Model):
     patch: str = POE2_PATCH
     league: str = DEFAULT_LEAGUE
     mode: str = "sc_trade"
+    league_matched: bool = True
+    sample_size: int = 0
+    xml_sample_size: int = 0
+    live_ladder_total: int = 0
+    ninja_search_url: str = ""
+    supports_scope: str = "main_skill"
     index_updated_at: str | None = None
     index_sources: list[str] = Field(default_factory=list)
     snapshot: NinjaSnapshotInfo | None = None
@@ -134,11 +143,14 @@ class NinjaBuildSearchReport(Poe2Model):
     preset: str | None = None
     sort_by: Literal["dps", "ehp", "level", "es", "life", "sleeper", "mobility"] = "dps"
     applied_filters: dict[str, str | float] = Field(default_factory=dict)
+    mode_ascendancy_share: list[NinjaFacetCount] = Field(default_factory=list)
     top_ascendancies: list[NinjaFacetCount] = Field(default_factory=list)
     top_skills: list[NinjaFacetCount] = Field(default_factory=list)
     top_supports: list[NinjaFacetCount] = Field(default_factory=list)
     top_uniques: list[NinjaFacetCount] = Field(default_factory=list)
     top_keystones: list[NinjaFacetCount] = Field(default_factory=list)
+    top_anoints: list[NinjaFacetCount] = Field(default_factory=list)
+    top_passive_nodes: list[NinjaFacetCount] = Field(default_factory=list)
     top_weapons: list[NinjaFacetCount] = Field(default_factory=list)
     dps_distribution: NinjaStatSummary = Field(default_factory=NinjaStatSummary)
     ehp_distribution: NinjaStatSummary = Field(default_factory=NinjaStatSummary)
@@ -167,7 +179,11 @@ class NinjaCharacterImport(Poe2Model):
         "poeninja_share_pob",
         "poe2db_pob",
         "maxroll_pob",
+        "maxroll_planner",
+        "mobalytics_guide",
+        "d2core_planner",
         "pobbin_pob",
+        "pastebin_pob",
         "poeninja_archived_corpus",
         "wegame_share",
     ]

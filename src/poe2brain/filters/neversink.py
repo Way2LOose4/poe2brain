@@ -9,6 +9,11 @@ from typing import Any
 from urllib.parse import quote
 
 from poe2brain.config import BUNDLED_DATA_DIR, DEFAULT_LEAGUE, POE2_PATCH
+from poe2brain.filters.coop import (
+    _query_top_bases_for_context,
+    build_day0_leveling_blocks,
+    get_archetype_filter_context,
+)
 from poe2brain.filters.generator import FilterGenerator
 from poe2brain.filters.grammar import (
     NUMERIC_OPERATORS,
@@ -16,6 +21,10 @@ from poe2brain.filters.grammar import (
     POE2_VALID_ACTIONS,
     POE2_VALID_CONDITIONS,
     RARITY_ORDINAL,
+    REMOVED_1_0_SUPPORT_GEMS,
+    REMOVED_1_0_VISION_RUNES,
+    RENAMED_1_0_BASETYPES,
+    RENAMED_1_0_SUPPORT_GEMS,
     VALID_COLOR_SET,
     VALID_NAMED_SOUND_SET,
     VALID_SHAPE_SET,
@@ -26,6 +35,16 @@ from poe2brain.filters.grammar import (
     get_filter_gamedata_index,
     parse_filter_text,
     split_code_and_comment,
+)
+from poe2brain.filters.sections import (
+    STRICTNESS_POLICIES,
+    GearOverrides,
+    _quote_list,
+    _render_show_block,
+    bucket_fungible_economy_items,
+    emit_currency_sections,
+    emit_unique_sections,
+    exalted_scale,
 )
 from poe2brain.filters.themes import BUILTIN_THEME_PRESETS, compose_theme, get_visual_theme
 from poe2brain.filters.validator import (
@@ -38,6 +57,7 @@ from poe2brain.http import Poe2HttpClient
 from poe2brain.models.filters import (
     BuildFilterContext,
     FilterCompileResult,
+    FilterCustomRules,
     FilterHealReport,
     SoundPackManifest,
     StrictnessTier,
@@ -55,6 +75,7 @@ STRICTNESS_TO_NEVERSINK_FILE: dict[StrictnessTier, str] = {
     StrictnessTier.SEMI_STRICT: "NeverSink's filter 2 - 2-SEMI-STRICT.filter",
     StrictnessTier.STRICT: "NeverSink's filter 2 - 3-STRICT.filter",
     StrictnessTier.VERY_STRICT: "NeverSink's filter 2 - 4-VERY-STRICT.filter",
+    StrictnessTier.UBER_PLUS_STRICT: "NeverSink's filter 2 - 6-UBER-PLUS-STRICT.filter",
     StrictnessTier.UBER_STRICT: "NeverSink's filter 2 - 5-UBER-STRICT.filter",
 }
 
@@ -253,11 +274,28 @@ _POE1_CLASS_ALIASES: dict[str, str] = {
     "scepters": "Sceptres",
     "body armor": "Body Armours",
     "body armors": "Body Armours",
+    "tower shield": "Tower Shields",
+    "tower shields": "Tower Shields",
+    "crest shield": "Crest Shields",
+    "crest shields": "Crest Shields",
+    "targe": "Targes",
+    "targes": "Targes",
+    "round shield": "Targes",
+    "round shields": "Targes",
+    "trap": "Traps",
+    "traptool": "Traps",
 }
+
+_SHIELD_SPLIT_CLASSES: tuple[str, ...] = ("Tower Shields", "Crest Shields", "Targes")
 
 _RENAMED_01_BASETYPES: dict[str, str] = {
     "dualstring bow": "Gemini Bow",
 }
+
+_RENAMED_1_0_BASETYPES: dict[str, str] = RENAMED_1_0_BASETYPES
+_REMOVED_1_0_VISION_RUNES_CI: frozenset[str] = frozenset(
+    r.lower() for r in REMOVED_1_0_VISION_RUNES
+)
 
 
 def _repair_raw_syntax_lines(raw_text: str, fixes: list[str]) -> str:
@@ -288,12 +326,16 @@ def _heal_single_class(
     low = val.strip().lower()
     if not low:
         return None, 'Removed empty Class literal ""'
+    if val in index.valid_filter_classes:
+        return val, None
     if val in index.internal_only_class_ids:
         target = index.internal_only_class_ids[val]
         return target, f'Healed singular/internal Class "{val}" -> "{target}"'
     if low in _POE1_CLASS_ALIASES:
         target = _POE1_CLASS_ALIASES[low]
-        return target, f'Migrated PoE1 Class "{val}" -> "{target}"'
+        return target, f'Migrated Class alias "{val}" -> "{target}"'
+    if low in ("shield", "shields") and "Tower Shields" in index.valid_filter_classes:
+        return "Tower Shields", f'Migrated pre-1.0 Class "{val}" -> "Tower Shields"'
     if low in internal_ci:
         target = internal_ci[low]
         return target, f'Healed singular/internal Class "{val}" -> "{target}"'
@@ -327,6 +369,28 @@ def _heal_single_basetype(
     low = clean.lower()
     if not clean:
         return None, 'Removed empty BaseType literal ""'
+
+    if low in _RENAMED_1_0_BASETYPES:
+        renamed = _RENAMED_1_0_BASETYPES[low]
+        if renamed in index.basetype_to_classes:
+            return renamed, f'Migrated Patch 1.0.0 BaseType "{val}" -> "{renamed}"'
+
+    if low in _REMOVED_1_0_VISION_RUNES_CI:
+        return None, f'Pruned Patch 1.0.0 removed Vision Rune "{val}"'
+
+    if low in RENAMED_1_0_SUPPORT_GEMS:
+        renamed_sup = RENAMED_1_0_SUPPORT_GEMS[low]
+        if renamed_sup in index.basetype_to_classes:
+            return (
+                renamed_sup,
+                f'Migrated Patch 1.0.0 Support/Skill highlight "{val}" -> "{renamed_sup}"',
+            )
+
+    if low in REMOVED_1_0_SUPPORT_GEMS:
+        return (
+            None,
+            f'Pruned obsolete Patch 1.0.0 support gem "{val}" ({REMOVED_1_0_SUPPORT_GEMS[low]})',
+        )
 
     if clean in index.dormant_or_removed_basetypes or low in dormant_ci:
         return None, f'Pruned dormant/removed BaseType "{val}"'
@@ -450,6 +514,26 @@ def _heal_parsed_filter_detailed(
                 valid_c: list[str] = []
                 valid_cq: list[bool] = []
                 for val, qf in zip(st.values, st.quoted_flags, strict=False):
+                    if (
+                        val.strip().lower() in ("shield", "shields")
+                        and "Shields" not in index.valid_filter_classes
+                        and any(c in index.valid_filter_classes for c in _SHIELD_SPLIT_CLASSES)
+                    ):
+                        expanded = [
+                            c for c in _SHIELD_SPLIT_CLASSES if c in index.valid_filter_classes
+                        ]
+                        fixes.append(
+                            f'L{st.line}: Migrated pre-1.0 Class "{val}" -> '
+                            + " ".join(f'"{c}"' for c in expanded)
+                            + "."
+                        )
+                        if val not in healed_items:
+                            healed_items.append(val)
+                        for exp_c in expanded:
+                            if exp_c not in valid_c:
+                                valid_c.append(exp_c)
+                                valid_cq.append(True if " " in exp_c else qf)
+                        continue
                     healed_c, fix_msg = _heal_single_class(
                         val,
                         is_exact=is_exact,
@@ -501,7 +585,7 @@ def _heal_parsed_filter_detailed(
                     drop_entire_block = True
                     fixes.append(
                         f"L{blk.line}: Pruned dead block #{blk.block_index} "
-                        "(all BaseTypes removed or obsolete in 0.5.5)."
+                        "(all BaseTypes removed or obsolete in PoE2)."
                     )
                     break
                 st.values = valid_vals
@@ -803,7 +887,7 @@ def heal_filter_text(
     filter_dir: Path | None = None,
     index: FilterGamedataIndex | None = None,
 ) -> FilterHealReport:
-    """Doctor and auto-heal broken PoE1 / PoE2 0.1 `.filter` text into valid Patch 0.5.5 syntax."""
+    """Doctor and auto-heal broken PoE1 / PoE2 0.1 `.filter` text into valid PoE2 syntax."""
     idx = index or get_filter_gamedata_index()
     validator = FilterValidator(idx)
     pre_report = validator.validate_text(raw_text, filter_dir=filter_dir)
@@ -818,7 +902,7 @@ def heal_filter_text(
         filter_dir=filter_dir,
         initial_fixes=initial_fixes,
     )
-    healed_text = parsed.render()
+    healed_text = parsed.render(preserve_import_order=True)
     post_report = validator.validate_text(healed_text, filter_dir=filter_dir)
 
     return FilterHealReport(
@@ -834,7 +918,7 @@ def heal_filter_text(
 
 
 class NeverSinkAdapter:
-    """Heals, enriches, and restyles MIT `NeverSink-Filter-for-PoE2` filters for Patch 0.5.5."""
+    """Heals, enriches, and restyles MIT `NeverSink-Filter-for-PoE2` filters for PoE2."""
 
     def __init__(
         self,
@@ -879,6 +963,8 @@ class NeverSinkAdapter:
                     import gzip
                     import json
 
+                    import httpx
+
                     resp = client.get_response(b_cand)
                     resp.raise_for_status()
                     raw = (
@@ -890,7 +976,7 @@ class NeverSinkAdapter:
                     filters_map = bundle.get("filters") if isinstance(bundle, dict) else None
                     if isinstance(filters_map, dict) and strictness.value in filters_map:
                         return str(filters_map[strictness.value])
-                except Exception:
+                except (httpx.HTTPError, OSError, ValueError):
                     continue
 
             if last_err is not None:
@@ -900,8 +986,38 @@ class NeverSinkAdapter:
             if own_client:
                 client.close()
 
+    def _sample_bases(
+        self, context: BuildFilterContext, league: str, gear_overrides: GearOverrides
+    ) -> dict[str, dict]:
+        """Limit the export to three public Trade2 searches, sharing one rate limiter."""
+        from poe2brain.trade.link_builder import build_trade_link
+        from poe2brain.trade.trade2_client import Trade2Client
+
+        weapons, armours = _query_top_bases_for_context(
+            context,
+            self.index,
+            hidden_classes=gear_overrides.hidden_classes,
+            covered_bases=gear_overrides.covered_bases(80, normal_only=True),
+        )
+        samples = {}
+        with Trade2Client(economy=self.generator.economy_service) as client:
+            for base in dict.fromkeys(weapons[:2] + armours[:1]):
+                quote = build_trade_link(
+                    base_type=base,
+                    min_ilvl=80,
+                    rarity="normal",
+                    corrupted=False,
+                    league=league,
+                    fetch_sample=10,
+                    trade2_client=client,
+                )
+                samples[base] = quote.model_dump(
+                    include={"distribution", "total_matches", "trade_url", "warnings"}
+                )
+        return samples
+
     def heal_parsed_filter(self, parsed: ParsedFilter) -> list[str]:
-        """Prunes removed/dormant BaseTypes & Classes and fixes PoE2 0.5.5 syntax traps in-place."""
+        """Prunes removed/dormant BaseTypes & Classes and fixes PoE2 syntax traps in-place."""
         _fixes, healed, _pruned = _heal_parsed_filter_detailed(parsed, self.index)
         return healed
 
@@ -926,6 +1042,9 @@ class NeverSinkAdapter:
         pob_slots: Sequence[str] | None = None,
         build_context: BuildFilterContext | None = None,
         build_contexts: Sequence[BuildFilterContext] | None = None,
+        archetype: str | None = None,
+        stage: str | None = None,
+        custom_rules: FilterCustomRules | None = None,
         filter_name: str = "poe2brain_neversink_healed",
         output_path: Path | None = None,
         overwrite: bool = False,
@@ -956,7 +1075,7 @@ class NeverSinkAdapter:
                 style_prompt, base_preset=base_p, overrides=theme_overrides
             )
         elif theme == "default":
-            resolved_theme = None if base_only else get_visual_theme("forbidden_abyss")
+            resolved_theme = None
         elif isinstance(theme, str):
             resolved_theme = get_visual_theme(theme)
         else:
@@ -970,6 +1089,9 @@ class NeverSinkAdapter:
             pob_slot=pob_slot,
             pob_slots=pob_slots,
         )
+        if resolved_build_ctx is None and archetype:
+            eff_stage = stage if stage in ("leveling", "endgame") else None
+            resolved_build_ctx = get_archetype_filter_context(archetype, stage=eff_stage)
 
         supplied_base = source_filter_text is not None or source_filter_path is not None
         preserve_rules = base_only and supplied_base
@@ -997,28 +1119,147 @@ class NeverSinkAdapter:
                     change_sounds=not base_only or sound_pack is not None,
                 )
 
-        injected_count = 0
-        if inject_055_overrides and (not base_only or resolved_build_ctx is not None):
+        has_custom_rules = custom_rules is not None and not custom_rules.is_empty
+        should_inject_std = inject_055_overrides and (
+            not base_only or resolved_build_ctx is not None
+        )
+        injected_count = economy_count = 0
+        price_source = None
+        base_samples = {}
+        if should_inject_std or has_custom_rules:
+            gear_overrides = GearOverrides.resolve(self.index, custom_rules)
             active_theme = resolved_theme or get_visual_theme("forbidden_abyss")
-            prices_ex = None
-            if not base_only:
-                prices_ex, _ = self.generator.collect_market_prices(
-                    league=league, use_live_economy=use_live_economy,
+            ov_text_blocks: list[str] = []
+            if has_custom_rules and custom_rules is not None:
+                ov_text_blocks.extend(
+                    self.generator.build_custom_rule_blocks(
+                        active_theme,
+                        custom_rules=custom_rules,
+                        sound_pack=sound_pack,
+                        require_custom_sounds=require_custom_sounds,
+                    )
                 )
-            ov_text_blocks = self.generator.build_poe2_override_blocks(
-                active_theme,
-                strictness=strict_tier,
-                build_context=resolved_build_ctx,
-                sound_pack=sound_pack,
-                require_custom_sounds=require_custom_sounds,
-                prices_ex=prices_ex,
-                include_economy=not base_only,
-            )
-            ov_parsed = parse_filter_text("\n\n".join(ov_text_blocks))
-            injected_count = len(ov_parsed.blocks)
-            parsed.blocks = ov_parsed.blocks + parsed.blocks
-            for idx_b, b in enumerate(parsed.blocks):
-                b.block_index = idx_b
+            if should_inject_std:
+                prices_ex = None
+                if not base_only:
+                    prices_ex, uniques, price_source = self.generator.collect_market_prices(
+                        league=league,
+                        use_live_economy=use_live_economy,
+                    )
+                    policy = STRICTNESS_POLICIES[strict_tier]
+                    buckets, _ = bucket_fungible_economy_items(
+                        self.index, prices_ex, policy, league=league
+                    )
+                    for tier, names in buckets.items():
+                        buckets[tier] = [
+                            n for n in names if n in prices_ex and tier in ("s_plus", "s", "a")
+                        ]
+                        economy_count += len(buckets[tier])
+                    ov_text_blocks.extend(
+                        emit_currency_sections(
+                            buckets,
+                            active_theme,
+                            sound_pack=sound_pack,
+                            require_custom_sounds=require_custom_sounds,
+                        )
+                    )
+                    if uniques:
+                        ov_text_blocks.extend(
+                            emit_unique_sections(
+                                uniques,
+                                policy,
+                                active_theme,
+                                exalted_scale=exalted_scale(prices_ex),
+                                chase_only=True,
+                                sound_pack=sound_pack,
+                                require_custom_sounds=require_custom_sounds,
+                            )
+                        )
+                    if use_live_economy and resolved_build_ctx and "ssf" not in league.lower():
+                        base_samples = self._sample_bases(
+                            resolved_build_ctx, league, gear_overrides
+                        )
+                        floor = 12 * exalted_scale(prices_ex)
+                        valuable = [
+                            name
+                            for name, sample in base_samples.items()
+                            if (d := sample["distribution"])
+                            and d["count_securable"] >= 3
+                            and d["securable_median_exalted"] is not None
+                            and d["securable_median_exalted"] >= floor
+                        ]
+                        if valuable:
+                            economy_count += len(valuable)
+                            ov_text_blocks.append(
+                                _render_show_block(
+                                    "craft_base",
+                                    "a",
+                                    [
+                                        "Rarity Normal",
+                                        "Corrupted False",
+                                        "ItemLevel >= 80",
+                                        f"BaseType == {_quote_list(valuable)}",
+                                    ],
+                                    active_theme.tiers["a"],
+                                    sound_pack=sound_pack,
+                                    require_custom_sounds=require_custom_sounds,
+                                )
+                            )
+                if resolved_build_ctx is not None and (
+                    stage == "leveling" or resolved_build_ctx.level < 68
+                ):
+                    ov_text_blocks.extend(
+                        build_day0_leveling_blocks(
+                            resolved_build_ctx,
+                            self.index,
+                            active_theme,
+                            hidden_classes=gear_overrides.hidden_classes,
+                            sound_pack=sound_pack,
+                            require_custom_sounds=require_custom_sounds,
+                        )
+                    )
+                ov_text_blocks.extend(
+                    self.generator.build_poe2_override_blocks(
+                        active_theme,
+                        strictness=strict_tier,
+                        build_context=resolved_build_ctx,
+                        sound_pack=sound_pack,
+                        require_custom_sounds=require_custom_sounds,
+                        prices_ex=prices_ex,
+                        include_economy=not base_only,
+                        gear_overrides=gear_overrides,
+                    )
+                )
+            if ov_text_blocks:
+                ov_parsed = parse_filter_text("\n\n".join(ov_text_blocks))
+                if resolved_theme is None and sound_pack is None:
+                    styles = {
+                        b.meta_tier: [s for s in b.statements if s.keyword in POE2_VALID_ACTIONS]
+                        for b in parsed.blocks
+                        if b.meta_type == "currency" and b.visibility == "Show"
+                    }
+                    for block in ov_parsed.blocks:
+                        if block.meta_type in (
+                            "currency",
+                            "uniques",
+                            "craft_base",
+                            "build_upgrade",
+                        ):
+                            tier = {"s_plus": "s", "s": "a", "a": "b"}.get(
+                                block.meta_tier or "", "a"
+                            )
+                            if actions := styles.get(tier):
+                                block.statements = [
+                                    s
+                                    for s in block.statements
+                                    if s.keyword not in POE2_VALID_ACTIONS
+                                ] + actions
+                injected_count = len(ov_parsed.blocks)
+                for idx_o, ov_blk in enumerate(ov_parsed.blocks):
+                    ov_blk.line = idx_o - injected_count
+                parsed.blocks = ov_parsed.blocks + parsed.blocks
+                for idx_b, b in enumerate(parsed.blocks):
+                    b.block_index = idx_b
 
         attribution = []
         notice = f"# Adapted for PoE2 Patch {POE2_PATCH} by poe2brain (GPL-3.0-only)."
@@ -1064,7 +1305,7 @@ class NeverSinkAdapter:
         written_path_str: str | None = None
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(compiled_text, encoding="utf-8")
+            output_path.write_text(compiled_text, encoding="utf-8", newline="\n")
             written_path_str = str(output_path)
 
         return FilterCompileResult(
@@ -1082,4 +1323,8 @@ class NeverSinkAdapter:
             build_context=resolved_build_ctx,
             healed_basetypes=healed_items,
             injected_override_blocks=injected_count,
+            economy_tiered_items=economy_count,
+            base_samples=base_samples,
+            price_source=price_source,
+            custom_rules=custom_rules if has_custom_rules else None,
         )

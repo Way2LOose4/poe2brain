@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""SQLite + FTS5 schema definition for `data/poe2_0.5.5.sqlite`."""
+"""SQLite + FTS5 schema definition for `data/poe2.sqlite`."""
 
 from __future__ import annotations
 
@@ -32,7 +32,11 @@ CREATE TABLE mechanics_facts (
     poe2_live_rule TEXT NOT NULL,
     formula_expr TEXT,
     source_ref TEXT NOT NULL,
-    patch_verified TEXT NOT NULL
+    patch_verified TEXT NOT NULL,
+    changed_in_patch TEXT,
+    prior_rule_0_5 TEXT,
+    pob2_calc_status TEXT,
+    preliminary INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE gems (
@@ -41,6 +45,11 @@ CREATE TABLE gems (
     gem_kind TEXT NOT NULL,
     color TEXT,
     support_tier INTEGER,
+    uncut_gem_tier INTEGER,
+    required_level INTEGER,
+    req_str INTEGER NOT NULL DEFAULT 0,
+    req_dex INTEGER NOT NULL DEFAULT 0,
+    req_int INTEGER NOT NULL DEFAULT 0,
     max_copies_per_char INTEGER,
     tags_json TEXT NOT NULL,
     req_weights_json TEXT NOT NULL,
@@ -50,7 +59,8 @@ CREATE TABLE gems (
     alt_quality_stats_json TEXT NOT NULL,
     is_live_poe2 INTEGER NOT NULL,
     dds_file TEXT,
-    art_leaf TEXT
+    art_leaf TEXT,
+    alias_ids_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX idx_gems_dds ON gems(lower(dds_file));
 
@@ -64,7 +74,9 @@ CREATE TABLE uniques (
     explicits_json TEXT NOT NULL,
     is_live_poe2 INTEGER NOT NULL,
     dds_file TEXT,
-    art_leaf TEXT
+    art_leaf TEXT,
+    drop_source TEXT,
+    has_variants INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_uniques_dds ON uniques(lower(dds_file));
 CREATE INDEX idx_uniques_leaf ON uniques(lower(art_leaf));
@@ -178,12 +190,6 @@ CREATE TABLE zh_item_modifiers (
     en_template TEXT NOT NULL
 );
 
-CREATE TABLE reference_crafting_prices (
-    key TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    exalted REAL NOT NULL
-);
-
 CREATE TABLE skill_mechanics (
     skill_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -195,9 +201,22 @@ CREATE TABLE skill_mechanics (
     mana_cost_l20 INTEGER,
     cooldown REAL,
     skill_types_json TEXT NOT NULL,
-    stat_sets_json TEXT NOT NULL
+    stat_sets_json TEXT NOT NULL,
+    level_scaling_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX idx_skill_mechanics_name ON skill_mechanics(lower(name));
+
+CREATE TABLE anoints (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    emotion_1 TEXT NOT NULL,
+    emotion_2 TEXT NOT NULL,
+    emotion_3 TEXT NOT NULL,
+    recipe_key TEXT NOT NULL,
+    stats_json TEXT NOT NULL
+);
+CREATE INDEX idx_anoints_name ON anoints(lower(name));
+CREATE INDEX idx_anoints_recipe ON anoints(recipe_key);
 
 CREATE TABLE granted_skills (
     skill_id TEXT PRIMARY KEY,
@@ -240,6 +259,68 @@ CREATE TABLE quest_rewards (
     quest_points INTEGER NOT NULL
 );
 
+CREATE TABLE passive_tree_classes (
+    class_index INTEGER PRIMARY KEY,
+    class_id INTEGER NOT NULL,
+    name TEXT NOT NULL UNIQUE,
+    base_str INTEGER NOT NULL DEFAULT 7,
+    base_dex INTEGER NOT NULL DEFAULT 7,
+    base_int INTEGER NOT NULL DEFAULT 7,
+    start_node_id INTEGER,
+    ascendancies_json TEXT NOT NULL DEFAULT '[]',
+    tree_version TEXT NOT NULL,
+    tree_source TEXT NOT NULL
+);
+
+CREATE TABLE passive_nodes (
+    node_id TEXT PRIMARY KEY,
+    string_id TEXT,
+    name TEXT NOT NULL,
+    node_type TEXT NOT NULL,
+    is_keystone INTEGER NOT NULL DEFAULT 0,
+    is_notable INTEGER NOT NULL DEFAULT 0,
+    is_ascendancy INTEGER NOT NULL DEFAULT 0,
+    is_jewel_socket INTEGER NOT NULL DEFAULT 0,
+    is_class_start INTEGER NOT NULL DEFAULT 0,
+    class_name TEXT,
+    ascendancy_name TEXT,
+    group_id INTEGER,
+    stats_json TEXT NOT NULL DEFAULT '[]',
+    flavour_text TEXT,
+    reminder_text_json TEXT NOT NULL DEFAULT '[]',
+    recipe_json TEXT NOT NULL DEFAULT '[]',
+    connections_json TEXT NOT NULL DEFAULT '[]',
+    icon TEXT,
+    tree_version TEXT NOT NULL,
+    tree_source TEXT NOT NULL,
+    is_free_allocate INTEGER NOT NULL DEFAULT 0,
+    is_multiple_choice INTEGER NOT NULL DEFAULT 0,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    unlock_constraint_json TEXT NOT NULL DEFAULT '{}',
+    is_only_weapon_set INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_passive_nodes_name ON passive_nodes(lower(name));
+CREATE INDEX idx_passive_nodes_type ON passive_nodes(node_type);
+CREATE INDEX idx_passive_nodes_ascendancy ON passive_nodes(lower(ascendancy_name));
+CREATE INDEX idx_passive_nodes_class ON passive_nodes(lower(class_name));
+
+CREATE TABLE patch_1_0_deltas (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    change_type TEXT NOT NULL,
+    renamed_from TEXT,
+    summary TEXT NOT NULL,
+    details_json TEXT NOT NULL DEFAULT '[]',
+    pob2_0_5_status TEXT NOT NULL,
+    source_section TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    patch TEXT NOT NULL DEFAULT '1.0.0'
+);
+CREATE INDEX idx_patch_1_0_deltas_type ON patch_1_0_deltas(entity_type);
+CREATE INDEX idx_patch_1_0_deltas_name ON patch_1_0_deltas(lower(name));
+
 CREATE VIRTUAL TABLE knowledge_fts USING fts5(
     doc_type,
     doc_id,
@@ -260,8 +341,65 @@ CREATE VIRTUAL TABLE knowledge_cjk_fts USING fts5(
 """
 
 
+RPN_SUPPORT_TABLES_DDL = """
+CREATE TABLE IF NOT EXISTS skill_effect_types (
+    skill_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    is_support INTEGER NOT NULL DEFAULT 0,
+    skill_types_json TEXT NOT NULL DEFAULT '[]',
+    minion_skill_types_json TEXT NOT NULL DEFAULT '[]',
+    require_skill_types_json TEXT NOT NULL DEFAULT '[]',
+    exclude_skill_types_json TEXT NOT NULL DEFAULT '[]',
+    add_skill_types_json TEXT NOT NULL DEFAULT '[]',
+    cannot_be_supported INTEGER NOT NULL DEFAULT 0,
+    ignore_minion_types INTEGER NOT NULL DEFAULT 0,
+    support_gems_only INTEGER NOT NULL DEFAULT 0,
+    is_trigger INTEGER NOT NULL DEFAULT 0,
+    hide_from_sidebar INTEGER NOT NULL DEFAULT 0,
+    has_stat_sets INTEGER NOT NULL DEFAULT 1,
+    is_lineage INTEGER NOT NULL DEFAULT 0,
+    is_legacy INTEGER NOT NULL DEFAULT 0,
+    is_hidden INTEGER NOT NULL DEFAULT 0,
+    from_item INTEGER NOT NULL DEFAULT 0,
+    from_tree INTEGER NOT NULL DEFAULT 0,
+    color INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_skill_effect_types_support
+    ON skill_effect_types(is_support);
+CREATE INDEX IF NOT EXISTS idx_skill_effect_types_name
+    ON skill_effect_types(lower(name));
+
+CREATE TABLE IF NOT EXISTS gem_granted_effects (
+    gem_id TEXT NOT NULL,
+    pob_gem_id TEXT NOT NULL,
+    gem_name TEXT NOT NULL,
+    effect_order INTEGER NOT NULL,
+    skill_id TEXT NOT NULL,
+    is_support_gem INTEGER NOT NULL DEFAULT 0,
+    support_tier INTEGER,
+    gem_families_json TEXT NOT NULL DEFAULT '[]',
+    is_lineage INTEGER NOT NULL DEFAULT 0,
+    is_kalguuran INTEGER NOT NULL DEFAULT 0,
+    is_live_poe2 INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (gem_id, effect_order, skill_id)
+);
+CREATE INDEX IF NOT EXISTS idx_gem_granted_effects_name
+    ON gem_granted_effects(lower(gem_name));
+CREATE INDEX IF NOT EXISTS idx_gem_granted_effects_skill
+    ON gem_granted_effects(skill_id);
+CREATE INDEX IF NOT EXISTS idx_gem_granted_effects_support
+    ON gem_granted_effects(is_support_gem, is_live_poe2);
+"""
+
+
+def ensure_rpn_support_tables(cur: sqlite3.Cursor) -> None:
+    """Create `skill_effect_types` and `gem_granted_effects` tables/indexes if absent."""
+    cur.executescript(RPN_SUPPORT_TABLES_DDL)
+
+
 def init_schema(conn: sqlite3.Connection) -> sqlite3.Cursor:
     """Create all gamedata tables, indexes, and FTS5 virtual tables on `conn`."""
     cur = conn.cursor()
     cur.executescript(SCHEMA_DDL)
+    ensure_rpn_support_tables(cur)
     return cur

@@ -10,11 +10,11 @@ import json
 import re
 import time
 import zlib
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache
+from typing import Any, Literal
 from urllib.parse import unquote
-from xml.sax.saxutils import escape as xml_escape
-from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 import httpx
 
@@ -22,8 +22,6 @@ from poe2brain.config import CN_IMPORT_HELP, USER_AGENT, get_cache_dir
 from poe2brain.http import Poe2HttpClient
 from poe2brain.i18n import (
     JEWEL_BASE_ZH_TO_EN,
-    KEYWORD_BASE_FALLBACKS,
-    SLOT_BASE_FALLBACKS,
     ZH_TO_EN_ALIASES,
     LocaleCatalog,
     canonical_item_modifier,
@@ -34,7 +32,24 @@ from poe2brain.i18n import (
     strip_inline_markup,
 )
 from poe2brain.i18n.resolver import apply_runic_prefix, get_jewel_radius_defaults
+from poe2brain.knowledge.db import GamedataDB
 from poe2brain.knowledge.tree import PassiveTree, try_load_passive_tree
+from poe2brain.pob.guide_xml import (
+    config_xml,
+    gem_xml,
+    items_xml,
+    passive_allocations,
+    serialize_pob2_xml,
+    skill_xml,
+    tree_xml,
+)
+from poe2brain.pob.slots import (
+    CHARM_SLOTS,
+    FLASK_SLOTS,
+    INVENTORY_SLOTS,
+    WEAPON_SETS,
+    weapon_set_for_slot,
+)
 
 WEGAME_POE2_API_BASE = "https://www.wegame.com.cn/api/v1/wegame.pallas.poe2.Profile"
 _WEGAME_SHARE_RE = re.compile(
@@ -48,8 +63,8 @@ def _default_jewel_slots() -> tuple[int, ...]:
     return tree.jewel_slots if tree is not None else ()
 
 
-# Backward-compatible export for `poe2brain.pob.cn`; dynamically derived from `PassiveTree`.
-JEWEL_SLOTS_0_5: tuple[int, ...] = _default_jewel_slots()
+# Default jewel slot IDs dynamically derived from `PassiveTree`.
+DEFAULT_JEWEL_SLOTS: tuple[int, ...] = _default_jewel_slots()
 
 
 def wegame_share_code(url_or_code: str) -> str | None:
@@ -74,25 +89,40 @@ def _post_wegame_json(
     endpoint: str,
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    resp = http.sync_client.post(
-        f"{WEGAME_POE2_API_BASE}/{endpoint}",
-        json=dict(payload),
-        headers={
-            "Content-Type": "application/json",
-            "Origin": "https://www.wegame.com.cn",
-            "Referer": "https://www.wegame.com.cn/helper/poe2/",
-            "User-Agent": USER_AGENT,
-        },
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict):
-        raise ValueError(f"Unexpected WeGame {endpoint} payload.")
-    res = data.get("result")
-    if isinstance(res, dict) and res.get("error_code") not in (None, 0):
-        msg = res.get("error_message") or res.get("error_code")
+    # WeGame sometimes returns a temporary business error in an HTTP 200.
+    # Spend the endpoint's original timeout across all attempts and sleeps.
+    deadline = time.monotonic() + http.timeout
+    for delay in (0, 0.5, 1, 1.5):
+        if delay:
+            if time.monotonic() + delay >= deadline:
+                break
+            time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        resp = http.sync_client.post(
+            f"{WEGAME_POE2_API_BASE}/{endpoint}",
+            json=dict(payload),
+            timeout=remaining,
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://www.wegame.com.cn",
+                "Referer": "https://www.wegame.com.cn/helper/poe2/",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected WeGame {endpoint} payload.")
+        res = data.get("result")
+        if not isinstance(res, dict) or res.get("error_code") in (None, 0, "0"):
+            return data
+        if resp.status_code == 200 and res["error_code"] in (8000014, "8000014"):
+            continue
+        msg = res.get("error_message") or res["error_code"]
         raise ValueError(f"WeGame 角色分享链接已失效或不可读 ({endpoint}: {msg})。{CN_IMPORT_HELP}")
-    return data
+    raise ValueError(f"WeGame 服务暂时不可用 ({endpoint}: 8000014)，请稍后重试。")
 
 
 def fetch_wegame_bundle(
@@ -168,29 +198,71 @@ def fetch_wegame_bundle(
             http.close()
 
 
-def _fallback_base_for_slot(raw_eq: Mapping[str, Any], raw_base_zh: str) -> str:
-    prop_txt = " ".join(
-        strip_inline_markup(str(p.get("name") or ""))
-        for p in (raw_eq.get("properties") or [])
-        if isinstance(p, dict)
-    )
-    combined = f"{raw_base_zh} {prop_txt}"
-    for keywords, base_en in KEYWORD_BASE_FALLBACKS:
-        if any(kw in combined for kw in keywords):
-            return base_en
-    inv = str(raw_eq.get("inventoryId") or "")
-    return SLOT_BASE_FALLBACKS.get(inv) or raw_base_zh or "Gold Ring"
+_FALLBACK_1_0_GEM_RENAMES: dict[str, str] = {
+    "shockburst shards": "Galvanic Shards",
+    "galvanic rounds": "Shockburst Rounds",
+    "projected mirage": "Mirage Archer",
+    "malignant growth": "Accelerated Growth II",
+    "find weakness": "Ambush",
+    "measured ammo conservation": "Ammo Conservation III",
+    "master's will": "Bidding III",
+    "surprise attack": "Blind I",
+    "blinding potency": "Blind II",
+    "pure brutality": "Brutality III",
+    "ancestral crescendo": "Crescendo III",
+    "elemental conflux": "Elemental Armament III",
+    "charged sparks": "Empowered Sparks I",
+    "polar sparks": "Empowered Sparks I",
+    "inferno": "Eternal Flame III",
+    "fresh clip": "Fresh Clip I",
+    "rapid clip": "Fresh Clip II",
+    "charge inhibitor": "Inhibitor",
+    "tectonic ground": "Jagged Ground II",
+    "burst nova": "Nova Projectiles II",
+    "overamplification": "Overcharge",
+    "pin": "Pin I",
+    "pervasive profanity": "Profanity II",
+    "phasing": "Projectile Acceleration II",
+    "heavy projectiles i": "Projectile Deceleration I",
+    "heavy projectiles ii": "Projectile Deceleration II",
+    "frantic rapid attacks": "Rapid Attacks III",
+    "subjugation": "Refraction III",
+    "remnant resonance": "Remnant Potency II",
+    "relentless stun": "Stun III",
+    "acute affliction": "Swift Affliction III",
+    "thrill of the kill i": "Thrill of the Kill",
+    "seismic upheaval": "Upheaval II",
+}
+
+
+def _get_1_0_gem_reverse_rename_map() -> dict[str, str]:
+    try:
+        from poe2brain.knowledge.patch_deltas import get_1_0_reverse_rename_map
+
+        loaded = get_1_0_reverse_rename_map("gem")
+        if loaded:
+            return loaded
+    except (ImportError, OSError, ValueError):
+        return dict(_FALLBACK_1_0_GEM_RENAMES)
+    return dict(_FALLBACK_1_0_GEM_RENAMES)
 
 
 def _resolve_class_and_ascendancy(
     raw_class: str,
     catalog: LocaleCatalog,
     tree: PassiveTree | None = None,
+    unmodeled_1_0: list[str] | None = None,
 ) -> tuple[str, str]:
     cleaned = strip_inline_markup(raw_class).strip()
     if not cleaned:
         return "Witch", ""
-    en_candidate = ZH_TO_EN_ALIASES.get(cleaned) or cleaned
+    en_candidate = (
+        catalog.zh_to_en_by_category["ascendancy"].get(cleaned)
+        or catalog.zh_to_en_by_category["class"].get(cleaned)
+        or ZH_TO_EN_ALIASES.get(cleaned)
+        or cleaned
+    )
+    en_candidate = re.sub(r"^The\s+", "", en_candidate, flags=re.IGNORECASE)
     norm = re.sub(r"[\s_-]+", "", en_candidate).lower()
 
     if tree is not None:
@@ -200,24 +272,95 @@ def _resolve_class_and_ascendancy(
         for asc_name, asc_info in tree.ascendancies.items():
             if re.sub(r"[\s_-]+", "", asc_name).lower() == norm:
                 return asc_info.class_name, asc_name
-        for cat, target_is_asc in (("ascendancy", True), ("class", False)):
-            for en_nm, zh_nm in catalog.build_names.get(cat, {}).items():
-                if zh_nm == cleaned:
-                    if target_is_asc and en_nm in tree.ascendancies:
-                        return tree.ascendancies[en_nm].class_name, en_nm
-                    if not target_is_asc and en_nm in tree.classes:
-                        return en_nm, ""
-        return "Witch", ""
 
-    for en_nm, zh_nm in catalog.build_names.get("class", {}).items():
-        if zh_nm == cleaned or re.sub(r"[\s_-]+", "", en_nm).lower() == norm:
-            return en_nm, ""
+    else:
+        class_name = catalog.en_by_category_lower["class"].get(en_candidate.lower())
+        if class_name:
+            return class_name, ""
+
+    if unmodeled_1_0 is not None:
+        unmodeled_1_0.append(f"class:{cleaned} -> fallback:Witch")
     return "Witch", ""
+
+
+_SLOT_ITEM_CLASS_FALLBACKS: dict[str, str] = {
+    "Amulet": "Amulet",
+    "Ring": "Ring",
+    "Ring2": "Ring",
+    "Belt": "Belt",
+    "Helm": "Helmet",
+    "BodyArmour": "Body Armour",
+    "Gloves": "Gloves",
+    "Boots": "Boots",
+}
+
+_KEYWORD_ITEM_CLASS_FALLBACKS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("咒符", "护符"), "UtilityFlask"),
+    (("魔力",), "ManaFlask"),
+    (("生命",), "LifeFlask"),
+    (("法器",), "Focus"),
+    (("圆盾", "targe"), "Targe"),
+    (("塔盾", "tower shield"), "Tower Shield"),
+    (("纹章盾", "crest shield"), "Crest Shield"),
+    (("轻盾", "buckler"), "Buckler"),
+    (("盾", "格挡"), "Tower Shield"),
+    (("盾", "格挡"), "Shield"),
+    (("双手剑", "巨剑", "two hand sword", "greatsword", "claymore"), "Two Hand Sword"),
+    (("单手剑", "细剑", "one hand sword", "sword", "rapier", "sabre"), "One Hand Sword"),
+    (("匕首", "dagger", "stiletto", "poignard", "kris"), "Dagger"),
+    (("陷阱", "trap"), "Trap"),
+    (("箭袋",), "Quiver"),
+    (("战矛", "长矛", "bladed spear"), "Spear"),
+    (("战弩", "十字弓", "弩"), "Crossbow"),
+    (("弓",), "Bow"),
+    (("细杖", "节杖"), "Warstaff"),
+    (("长杖",), "Staff"),
+    (("权杖",), "Sceptre"),
+    (("法杖",), "Wand"),
+)
+
+_PROXY_BASE_1_0_BY_CLASS: dict[str, str] = {
+    "Tower Shield": "Splintered Tower Shield",
+    "Crest Shield": "Blazon Crest Shield",
+    "Targe": "Hardwood Targe",
+    "Buckler": "Leather Buckler",
+    "One Hand Sword": "Shortsword",
+    "Two Hand Sword": "Iron Greatsword",
+    "Dagger": "Glass Shank",
+    "Trap": "Clay Trap",
+}
+
+
+def _infer_base_from_item_class(
+    raw_eq: Mapping[str, Any], raw_base_zh: str, catalog: LocaleCatalog
+) -> str | None:
+    """Pick the class-default base when the zh base name is unknown but its class is evident."""
+    if base := catalog.default_base_by_class.get(raw_base_zh):
+        return base
+    if raw_base_zh.strip().lower() == "bladed spear":
+        return "Sword Spear"
+    prop_txt = " ".join(
+        strip_inline_markup(str(p.get("name") or ""))
+        for p in (raw_eq.get("properties") or [])
+        if isinstance(p, dict)
+    )
+    combined = f"{raw_base_zh} {prop_txt}"
+    combined_low = combined.lower()
+    for keywords, item_class in _KEYWORD_ITEM_CLASS_FALLBACKS:
+        if any(kw in combined_low for kw in keywords):
+            if base := catalog.default_base_by_class.get(item_class):
+                return base
+            if proxy := _PROXY_BASE_1_0_BY_CLASS.get(item_class):
+                return proxy
+    inv = str(raw_eq.get("inventoryId") or "")
+    item_class = _SLOT_ITEM_CLASS_FALLBACKS.get(inv, "")
+    return catalog.default_base_by_class.get(item_class) if item_class else None
 
 
 def _resolve_equipment_identity(
     raw_eq: Mapping[str, Any],
     catalog: LocaleCatalog,
+    base_gaps: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """Return `(rarity_upper, english_or_display_title, canonical_english_base)`."""
     raw_name_zh = strip_inline_markup(str(raw_eq.get("name") or "")).strip()
@@ -245,7 +388,11 @@ def _resolve_equipment_identity(
 
     base_en = resolve_entity(raw_base_zh, category="base_item", icon_url=icon_url, ilvl=ilvl)
     if not base_en:
-        base_en = _fallback_base_for_slot(raw_eq, raw_base_zh)
+        inferred = _infer_base_from_item_class(raw_eq, raw_base_zh, catalog)
+        if base_gaps is not None:
+            gap = f"→{inferred}（按类别近似）" if inferred else "（无法识别）"
+            base_gaps.append(raw_base_zh + gap)
+        base_en = inferred or raw_base_zh
 
     if is_unique:
         rarity = "UNIQUE"
@@ -325,6 +472,58 @@ def _is_granted_skill_socket(si: Mapping[str, Any], catalog: LocaleCatalog | Non
     return not _is_socketed_jewel(si)
 
 
+@dataclass(frozen=True, slots=True)
+class _TriggeredSkill:
+    name: str
+    skill_id: str
+    item_skill_id: str
+
+
+@cache
+def _triggered_skills() -> dict[str, _TriggeredSkill]:
+    """Engine effects without a socketable PoB gem, including 1.0 client-only gem IDs."""
+    with GamedataDB() as db:
+        rows = db.query_all(
+            """
+            SELECT s.name, g.name, s.skill_id, a.skill_id
+            FROM skill_effect_types s
+            LEFT JOIN gems g ON g.id = 'Metadata/Items/Gems/SkillGem'
+                || substr(s.skill_id, 1, length(s.skill_id) - length('Player'))
+            LEFT JOIN gem_granted_effects a ON a.gem_name = s.name
+                AND a.effect_order = 0 AND NOT a.is_support_gem
+            WHERE s.skill_id LIKE 'Triggered%Player' AND NOT s.is_support
+              AND NOT EXISTS (SELECT 1 FROM gem_granted_effects e WHERE e.skill_id = s.skill_id)
+            """
+        )
+    return {
+        # A real active with the same name (Ice Fragments) wins for item grants.
+        name.lower(): _TriggeredSkill(effect, skill_id, active or skill_id)
+        for effect, client, skill_id, active in rows
+        for name in (effect, client)
+        if name
+    }
+
+
+@cache
+def _option_grants() -> dict[int, set[str]]:
+    with GamedataDB() as db:
+        rows = db.query_all(
+            "SELECT node_id, options_json FROM passive_nodes "
+            "WHERE is_ascendancy AND is_multiple_choice AND options_json LIKE '%Grants Skill:%'"
+        )
+    grants: dict[int, set[str]] = {}
+    for parent, options in rows:
+        for option in json.loads(options).values():
+            names = {
+                line.removeprefix("Grants Skill: ").casefold()
+                for line in option["stats"]
+                if line.startswith("Grants Skill: ")
+            }
+            grants.setdefault(int(parent), set()).update(names)
+            grants[int(option["id"])] = names
+    return grants
+
+
 def _parse_wegame_granted_skills(
     raw_eq: Mapping[str, Any],
     catalog: LocaleCatalog,
@@ -359,13 +558,26 @@ def _parse_wegame_granted_skills(
         if not en_skill:
             continue
         en_skill = en_skill.removesuffix(" Support").strip()
-        line = (
-            f"Grants Skill: Level {lvl} {en_skill}"
-            if lvl is not None
-            else f"Grants Skill: {en_skill}"
-        )
-        out.append((en_skill, lvl, line))
+        trigger = _triggered_skills().get(en_skill.lower())
+        name = trigger.name if trigger else en_skill
+        line = f"Grants Skill: Level {lvl} {name}" if lvl is not None else f"Grants Skill: {name}"
+        out.append((name, lvl, line))
     return out
+
+
+def _gem_properties(props: Any) -> Iterator[tuple[str, str]]:
+    for prop in props or []:
+        if not isinstance(prop, Mapping):
+            continue
+        pname = strip_inline_markup(str(prop.get("name") or "")).strip()
+        vals = prop.get("values")
+        val0 = (
+            strip_inline_markup(str(vals[0][0]))
+            if isinstance(vals, list) and vals and vals[0]
+            else ""
+        )
+        if val0:
+            yield pname, val0
 
 
 def _extract_gem_level_quality_reservation(
@@ -380,18 +592,7 @@ def _extract_gem_level_quality_reservation(
     support_quality_bonus = 0
     spirit_flat: int | None = None
 
-    for prop in props or []:
-        if not isinstance(prop, Mapping):
-            continue
-        pname = strip_inline_markup(str(prop.get("name") or "")).strip()
-        vals = prop.get("values")
-        val0 = (
-            strip_inline_markup(str(vals[0][0]))
-            if isinstance(vals, list) and vals and vals[0]
-            else ""
-        )
-        if not val0:
-            continue
+    for pname, val0 in _gem_properties(props):
         if pname in {"等级", "Level"}:
             m = re.search(r"\d+", val0)
             if m:
@@ -440,14 +641,48 @@ def _extract_gem_level_quality_reservation(
     return final_base_level, corrupt_level, final_quality, spirit_flat
 
 
+def _note_text(value: str) -> str:
+    # Remove XML controls, PoB colour codes and rich links before serializing.
+    plain = re.sub(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]", " ", value)
+    plain = re.sub(r"\^x[\da-fA-F]{6}|\^\d", "", plain)
+    return strip_inline_markup(re.sub(r"\]\([^)]*\)", "]", plain))
+
+
+def _gem_label(gem: Mapping[str, Any]) -> str:
+    label = gem.get("baseType") or gem.get("typeLine") or gem.get("name") or ""
+    return _note_text(str(label)).replace("|", "｜")[:160]
+
+
+def _gem_note(gem: Mapping[str, Any]) -> str:
+    return _note_text(str(gem.get("note") or ""))[:512]
+
+
+def _skill_link_note(group: list[Mapping[str, Any]]) -> str:
+    """Keep the actual displayed L/Q, without the simulator's defaults or adjustments."""
+    link = []
+    for gem in group:
+        parts = [_gem_label(gem) or "?"]
+        for key, value in _gem_properties(gem.get("properties")):
+            match = re.search(r"\d+", value)
+            if match and key in {"Level", "等级"}:
+                parts.append(f"L{match[0]}")
+            elif match and key in {"Quality", "品质"}:
+                parts.append(f"Q{match[0]}%")
+        if note := _gem_note(gem):
+            parts.append(f"({note})")
+        link.append(" ".join(parts))
+    return " — ".join(link)
+
+
 def _resolve_gem_entry(
     raw_gem: Mapping[str, Any],
     catalog: LocaleCatalog,
+    *,
+    rename_map: Mapping[str, str],
+    renamed_gems_1_0: list[str] | None = None,
 ) -> tuple[str, str, bool, str | None] | None:
     """Return `(gem_id, english_name_spec, is_support, spectre_id)`."""
-    raw_label = strip_inline_markup(
-        str(raw_gem.get("baseType") or raw_gem.get("typeLine") or "")
-    ).strip()
+    raw_label = _gem_label(raw_gem)
     if not raw_label:
         return None
     is_sup = bool(raw_gem.get("support"))
@@ -472,32 +707,310 @@ def _resolve_gem_entry(
                 return gid, f"{label_prefix}: {spec_hit[1]}", False, spec_hit[0]
             return gid, f"{label_prefix}: {mon_en}", False, None
 
-    norm_zh = re.sub(r"(?<=[\u3400-\u9fff])([IVX]+)$", r" \1", raw_label)
+    # Retain exact support readings before trying the legacy CN/TW suffixes.
+    stem = re.sub(r"\s*(?:辅助|輔助|（[辅輔]）|\([辅輔]\))$", "", raw_label)
+    norm_zh = re.sub(r"(?<=[\u3400-\u9fff])([IVX]+)$", r" \1", stem)
+    if stem != raw_label:
+        is_sup = True
     en_name = (
-        catalog.gem_zh_to_en.get(norm_zh)
+        (catalog.support_zh_to_en.get(raw_label) if is_sup else None)
+        or (catalog.support_zh_to_en.get(norm_zh) if is_sup else None)
+        or catalog.gem_zh_to_en.get(norm_zh)
         or catalog.gem_zh_to_en.get(raw_label)
-        or catalog.gem_zh_to_en.get(norm_zh.removesuffix("辅助").strip())
         or ZH_TO_EN_ALIASES.get(norm_zh)
         or (raw_label if not contains_cjk(raw_label) else None)
     )
     if not en_name:
         return None
 
-    low = en_name.lower().removesuffix(" support").strip()
+    low = en_name.replace("\u2019", "'").lower().removesuffix(" support").strip()
+    if stem != raw_label and low not in catalog.support_gems_by_en:
+        return None
     if is_sup:
         gid = catalog.support_gems_by_en.get(low) or catalog.active_gems_by_en.get(low)
     else:
         gid = catalog.active_gems_by_en.get(low) or catalog.support_gems_by_en.get(low)
+
+    resolved_name = en_name.removesuffix(" Support")
+    is_synthetic_1_0_gid = bool(gid) and not str(gid).startswith("Metadata/")
+    if not gid or is_synthetic_1_0_gid or (low == "elemental conflux" and is_sup):
+        mapped = rename_map.get(low)
+        if mapped and (low != "elemental conflux" or is_sup):
+            mapped_low = mapped.lower().strip()
+            mapped_gid = (
+                (
+                    catalog.support_gems_by_en.get(mapped_low)
+                    or catalog.active_gems_by_en.get(mapped_low)
+                )
+                if is_sup
+                else (
+                    catalog.active_gems_by_en.get(mapped_low)
+                    or catalog.support_gems_by_en.get(mapped_low)
+                )
+            )
+            if not mapped_gid and mapped_low == "empowered sparks ii":
+                mapped = "Empowered Sparks I"
+                mapped_gid = catalog.support_gems_by_en.get("empowered sparks i")
+            if mapped_gid:
+                if renamed_gems_1_0 is not None:
+                    renamed_gems_1_0.append(f"{resolved_name} -> {mapped}")
+                return mapped_gid, mapped, is_sup, None
+
+    if not gid and not is_sup and (trigger := _triggered_skills().get(low)):
+        gid = trigger.skill_id
     if not gid:
         return None
-    return gid, en_name.removesuffix(" Support"), is_sup, None
+    return gid, resolved_name, is_sup, None
+
+
+@dataclass(frozen=True, slots=True)
+class _WeGameQuestPassive:
+    hash_id: int
+    kind: Literal["fixed", "choice"]
+    passive_id: str
+    name: str
+    config_var: str
+    options_hint: str = ""
+
+
+# PoE2 1.0 hidden campaign quest reward passive hashes emitted in WeGame `GetTalentTree.hashes`
+# PoB2 0.27+ uses these same IDs in the native passive tree.
+_WEGAME_QUEST_PASSIVES: tuple[_WeGameQuestPassive, ...] = (
+    _WeGameQuestPassive(
+        34570,
+        "fixed",
+        "QuestFlagRewardPassiveCroneDropUsed",
+        "Head of the Winter Wolf",
+        "questAct 1ClearfellBeira",
+    ),
+    _WeGameQuestPassive(
+        46213,
+        "fixed",
+        "QuestFlagRewardPassiveSpiritDraught1Used",
+        "Gembloom Skull",
+        "questAct 1FreythornKing In The Mists",
+    ),
+    _WeGameQuestPassive(
+        17386,
+        "fixed",
+        "QuestFlagRewardPassiveManorGargoyleUsed",
+        "Candlemass' Essence",
+        "questAct 1Ogham ManorCandlemass",
+    ),
+    _WeGameQuestPassive(
+        49308,
+        "fixed",
+        "QuestFlagRewardPassiveKinarhaShrineActivated",
+        "Sisters of Garukhan",
+        "questAct 2Spires of DesharSisters of Garukhan Shrine",
+    ),
+    _WeGameQuestPassive(
+        14354,
+        "fixed",
+        "QuestFlagRewardPassiveSpiritDraught2Used",
+        "Gemrot Skull",
+        "questAct 3Azak BogIgnagduk",
+    ),
+    _WeGameQuestPassive(
+        49123,
+        "fixed",
+        "QuestFlagRewardPassiveSoulCoreConsumableUsed",
+        "The Flame Core",
+        "questAct 3Jiquani's MachinariumBlackjaw",
+    ),
+    _WeGameQuestPassive(
+        9654,
+        "fixed",
+        "QuestFlagRewardPassiveNavaliCorpseActivated",
+        "Eye of Hinekora",
+        "questAct 4Eye of HinekoraSilent Hall",
+    ),
+    _WeGameQuestPassive(
+        48343,
+        "fixed",
+        "QuestFlagRewardPassiveWaterWheelVial-TitansHeadUsed",
+        "Mysterious Vial",
+        "questInterlude 2Khari CrossingMolten Shrine",
+    ),
+    _WeGameQuestPassive(
+        55625,
+        "fixed",
+        "QuestFlagRewardPassiveGemcrustSkullUsed",
+        "Gemcrust Skull",
+        "questInterlude 3Kriar VillageLythara",
+    ),
+    _WeGameQuestPassive(
+        22820,
+        "choice",
+        "QuestFlagRewardPassiveMedallion",
+        "Clan Relics",
+        "questAct 2Valley of the TitansMedallion",
+        "+1 Charm Slot + 30% Charm Charges / Duration",
+    ),
+    _WeGameQuestPassive(
+        52660,
+        "choice",
+        "QuestFlagRewardPassiveSnakeLadyPotion_",
+        "Venom Draught",
+        "questAct 3Venom CryptsVenom Draught",
+        "25% Stun Threshold / 30% Ailment Threshold / 25% Mana Regen",
+    ),
+    _WeGameQuestPassive(
+        61963,
+        "choice",
+        "QuestFlagRewardPassiveAct4Totem",
+        "Karui Lesson",
+        "questAct 4Eye of HinekoraTribal Medicine",
+        "30% Global Defences / Armour-to-Ele + Deflection + ES Recharge",
+    ),
+    _WeGameQuestPassive(
+        30762,
+        "choice",
+        "QuestFlagRewardPassiveTattoo1_",
+        "Tattoo of Tawhoa",
+        "questAct 4Halls Of The DeadTawhoa's Test",
+        "+5 Dex / +5% Lightning Res",
+    ),
+    _WeGameQuestPassive(
+        61559,
+        "choice",
+        "QuestFlagRewardPassiveTattoo2",
+        "Tattoo of Tasalio",
+        "questAct 4Halls Of The DeadTasalio's Test",
+        "+5 Int / +5% Cold Res",
+    ),
+    _WeGameQuestPassive(
+        7855,
+        "choice",
+        "QuestFlagRewardPassiveTattoo3",
+        "Tattoo of Ngamahu",
+        "questAct 4Halls Of The DeadNgamahu's Test",
+        "+5 Str / +5% Fire Res",
+    ),
+    _WeGameQuestPassive(
+        64768,
+        "choice",
+        "QuestFlagRewardPassiveJusticeScaleActive",
+        "Goddess of Justice",
+        "questAct 4Abandoned PrisonGoddess of Justice",
+        "30% Life / Mana Flask Recovery",
+    ),
+)
+
+_WEGAME_QUEST_PASSIVES_BY_HASH: dict[int, _WeGameQuestPassive] = {
+    entry.hash_id: entry for entry in _WEGAME_QUEST_PASSIVES
+}
+
+
+def _extract_override_stat_lines(override: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract translated English lines and untranslated CJK lines from a quest `skill_override`."""
+    translated: list[str] = []
+    untranslated: list[str] = []
+    seen_low: set[str] = set()
+
+    for raw_st in override.get("stats") or []:
+        text = strip_inline_markup(str(raw_st)).strip()
+        if not text:
+            continue
+        en = canonical_item_modifier(text).strip()
+        if not en:
+            continue
+        if contains_cjk(en):
+            untranslated.append(en)
+        elif en.lower() not in seen_low:
+            seen_low.add(en.lower())
+            translated.append(en)
+
+    for attr_field, attr_name in (
+        ("grantedStrength", "Strength"),
+        ("grantedDexterity", "Dexterity"),
+        ("grantedIntelligence", "Intelligence"),
+    ):
+        raw_val = override.get(attr_field)
+        if isinstance(raw_val, (int, float)) and raw_val > 0:
+            val_int = int(round(raw_val))
+            line = f"+{val_int} to {attr_name}"
+            if not any(attr_name.lower() in existing for existing in seen_low):
+                seen_low.add(line.lower())
+                translated.append(line)
+
+    return translated, untranslated
+
+
+def _extract_wegame_quest_passives(
+    raw_hashes: Sequence[int],
+    set_nodes: Mapping[int, Sequence[int]],
+    raw_skill_overrides: Mapping[Any, Any] | None,
+) -> tuple[
+    list[int],
+    dict[int, list[int]],
+    set[str],
+    dict[str, list[str]],
+    list[_WeGameQuestPassive],
+    list[str],
+]:
+    """Strip PoE2 1.0 hidden campaign quest hashes from WeGame tree payloads and extract rewards."""
+    overrides = raw_skill_overrides if isinstance(raw_skill_overrides, Mapping) else {}
+    confirmed_fixed_vars: set[str] = set()
+    choice_override_stats: dict[str, list[str]] = {}
+    present_choice_quests: list[_WeGameQuestPassive] = []
+    seen_choice_hashes: set[int] = set()
+    untranslated_choice_lines: list[str] = []
+
+    def _record_quest(entry: _WeGameQuestPassive) -> None:
+        if entry.kind == "fixed":
+            confirmed_fixed_vars.add(entry.config_var)
+            return
+        if entry.hash_id in seen_choice_hashes:
+            return
+        seen_choice_hashes.add(entry.hash_id)
+        present_choice_quests.append(entry)
+        ov = overrides.get(str(entry.hash_id))
+        if not isinstance(ov, Mapping):
+            ov = overrides.get(entry.hash_id)
+        if isinstance(ov, Mapping):
+            tr_lines, bad_lines = _extract_override_stat_lines(ov)
+            if tr_lines:
+                choice_override_stats[entry.config_var] = tr_lines
+            untranslated_choice_lines.extend(bad_lines)
+
+    filtered_hashes: list[int] = []
+    for h in raw_hashes:
+        if quest := _WEGAME_QUEST_PASSIVES_BY_HASH.get(h):
+            _record_quest(quest)
+        else:
+            filtered_hashes.append(h)
+
+    filtered_sets: dict[int, list[int]] = {}
+    for ws, ids in set_nodes.items():
+        kept: list[int] = []
+        for h in ids:
+            if quest := _WEGAME_QUEST_PASSIVES_BY_HASH.get(h):
+                _record_quest(quest)
+            else:
+                kept.append(h)
+        filtered_sets[ws] = kept
+
+    return (
+        filtered_hashes,
+        filtered_sets,
+        confirmed_fixed_vars,
+        choice_override_stats,
+        present_choice_quests,
+        untranslated_choice_lines,
+    )
 
 
 def _quest_config_inputs(
     raw_quest_stats: list[str],
     quests: list[dict[str, Any]],
+    *,
+    confirmed_vars: set[str] | None = None,
+    choice_override_stats: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[tuple[str, str, str]], int | None]:
-    """Match WeGame `quest_stats` into PoB2 `<Config>` inputs and `configBossFaceBroken`."""
+    """Match WeGame `quest_stats` and 1.0 quest hashes into PoB2 `<Config>` inputs."""
+    confirmed = set(confirmed_vars) if confirmed_vars else set()
+    choice_overrides = choice_override_stats or {}
 
     def _stat_key_val(line: str) -> tuple[str, float]:
         clean = strip_inline_markup(line).strip()
@@ -517,53 +1030,7 @@ def _quest_config_inputs(
         else:
             totals[key] = totals.get(key, 0.0) + val
 
-    # Exact subset-sum decomposition for stacked additive permanent quests (e.g. Spirit quests
-    # across Act 1 / Act 3 / Interlude summed into one WeGame line) — derived from `catalog.quests`.
-    stacked_groups: dict[str, list[tuple[str, int]]] = {}
-    for q in quests:
-        if q.get("kind") != "permanent_stat":
-            continue
-        parts = [s.strip() for s in str(q.get("stat_text") or "").split(";") if s.strip()]
-        if len(parts) != 1:
-            continue
-        qk, qv = _stat_key_val(parts[0])
-        base_k = qk.removeprefix("+")
-        int_v = int(round(qv))
-        if int_v > 0 and abs(qv - int_v) < 1e-6:
-            stacked_groups.setdefault(base_k, []).append((str(q["var"]), int_v))
-
-    resolved_stacked_vars: set[str] = set()
-    for base_k, group_quests in stacked_groups.items():
-        if len(group_quests) < 2:
-            continue
-        total_avail = int(round(totals.get(base_k, 0.0) + totals.get(f"+{base_k}", 0.0)))
-        if total_avail <= 0:
-            continue
-        # DP over quest indices in campaign order: prefer fewer quests, then earlier acts on ties.
-        dp: dict[int, tuple[int, ...]] = {0: ()}
-        for q_idx, (_q_var, q_val) in enumerate(group_quests):
-            if q_val <= 0 or q_val > total_avail:
-                continue
-            updates: dict[int, tuple[int, ...]] = {}
-            for cur_sum, cur_pick in dp.items():
-                nxt_sum = cur_sum + q_val
-                if nxt_sum > total_avail:
-                    continue
-                cand = (*cur_pick, q_idx)
-                prev = dp.get(nxt_sum)
-                if prev is None or (len(cand), cand) < (len(prev), prev):
-                    prev_upd = updates.get(nxt_sum)
-                    if prev_upd is None or (len(cand), cand) < (len(prev_upd), prev_upd):
-                        updates[nxt_sum] = cand
-            dp.update(updates)
-        chosen_idxs = dp.get(total_avail)
-        if chosen_idxs:
-            for q_idx in chosen_idxs:
-                resolved_stacked_vars.add(group_quests[q_idx][0])
-            totals.pop(base_k, None)
-            totals.pop(f"+{base_k}", None)
-
-    def _consume(lines: list[str]) -> bool:
+    def _consume(lines: Sequence[str]) -> bool:
         req = [_stat_key_val(ln) for ln in lines if ln.strip()]
         if not req:
             return False
@@ -580,22 +1047,128 @@ def _quest_config_inputs(
                 totals[alt_k] = max(0.0, totals.get(alt_k, 0.0) - v)
         return True
 
+    # Partition single-line integer permanent quests into stacked groups (e.g. Spirit quests
+    # across Acts 1-6 summed into one WeGame line) vs non-stacked fixed rewards.
+    stacked_all: dict[str, list[tuple[str, int]]] = {}
+    for q in quests:
+        if q.get("kind") != "permanent_stat":
+            continue
+        parts = [s.strip() for s in str(q.get("stat_text") or "").split(";") if s.strip()]
+        if len(parts) != 1:
+            continue
+        qk, qv = _stat_key_val(parts[0])
+        base_k = qk.removeprefix("+")
+        int_v = int(round(qv))
+        if int_v > 0 and abs(qv - int_v) < 1e-6:
+            stacked_all.setdefault(base_k, []).append((str(q["var"]), int_v))
+
+    stacked_var_set: set[str] = {
+        q_var
+        for group in stacked_all.values()
+        if len(group) >= 2
+        for q_var, _q_val in group
+    }
+
+    # For non-stacked confirmed fixed rewards (e.g. Act 1 +10% Cold Res), deduct ONLY when the
+    # full fixed amount is present in `totals` so un-echoed 1.0 hashes never wipe smaller choice
+    # rewards sharing the same normalized stat key (e.g. Act 4 Tattoo +5% Cold Res).
+    for q in quests:
+        var = str(q.get("var") or "")
+        if q.get("kind") == "permanent_stat" and var in confirmed and var not in stacked_var_set:
+            _consume([s.strip() for s in str(q.get("stat_text") or "").split(";")])
+
+    resolved_stacked_vars: set[str] = set()
+    for base_k, group_quests in stacked_all.items():
+        if len(group_quests) < 2:
+            continue
+        total_avail = int(round(totals.get(base_k, 0.0) + totals.get(f"+{base_k}", 0.0)))
+        if total_avail <= 0:
+            continue
+        confirmed_vals = [q_val for q_var, q_val in group_quests if q_var in confirmed]
+        unconfirmed_quests = [
+            (q_var, q_val) for q_var, q_val in group_quests if q_var not in confirmed
+        ]
+
+        # Reachable sums of confirmed quests that may have been echoed into `quest_stats`.
+        echoed_sums: set[int] = {0}
+        for c_val in confirmed_vals:
+            echoed_sums |= {s + c_val for s in echoed_sums if s + c_val <= total_avail}
+
+        # DP over unconfirmed quests in campaign order: prefer fewer quests, then earlier acts.
+        dp: dict[int, tuple[int, ...]] = {0: ()}
+        for q_idx, (_q_var, q_val) in enumerate(unconfirmed_quests):
+            if q_val <= 0 or q_val > total_avail:
+                continue
+            updates: dict[int, tuple[int, ...]] = {}
+            for cur_sum, cur_pick in dp.items():
+                nxt_sum = cur_sum + q_val
+                if nxt_sum > total_avail:
+                    continue
+                cand = (*cur_pick, q_idx)
+                prev = dp.get(nxt_sum)
+                if prev is None or (len(cand), cand) < (len(prev), prev):
+                    prev_upd = updates.get(nxt_sum)
+                    if prev_upd is None or (len(cand), cand) < (len(prev_upd), prev_upd):
+                        updates[nxt_sum] = cand
+            dp.update(updates)
+
+        # Attribute `total_avail` to echoed confirmed quests first (largest valid `echo_sum`)
+        # so hybrid `hashes` + `quest_stats` payloads cannot double-match identical-stat quests.
+        chosen_idxs: tuple[int, ...] | None = None
+        for echo_sum in sorted(echoed_sums, reverse=True):
+            rem = total_avail - echo_sum
+            if rem in dp:
+                chosen_idxs = dp[rem]
+                break
+        if chosen_idxs is not None:
+            for q_idx in chosen_idxs:
+                resolved_stacked_vars.add(unconfirmed_quests[q_idx][0])
+            totals.pop(base_k, None)
+            totals.pop(f"+{base_k}", None)
+
+    def _match_override_option(ov_lines: Sequence[str], option_parts: Sequence[str]) -> bool:
+        ov_bag: dict[str, float] = {}
+        for ln in ov_lines:
+            if not ln.strip():
+                continue
+            ok, ov_val = _stat_key_val(ln)
+            base_ok = ok.removeprefix("+")
+            ov_bag[base_ok] = ov_bag.get(base_ok, 0.0) + ov_val
+        req = [_stat_key_val(p) for p in option_parts if p.strip()]
+        if not req:
+            return False
+        for k, v in req:
+            if ov_bag.get(k.removeprefix("+"), 0.0) + 1e-6 < v:
+                return False
+        return True
+
     inputs: list[tuple[str, str, str]] = []
     for q in quests:
         var = q["var"]
         if q["kind"] == "permanent_stat":
-            if var in resolved_stacked_vars:
+            if var in confirmed or var in resolved_stacked_vars:
                 matched = True
+            elif var in stacked_var_set:
+                matched = False
             else:
                 matched = _consume([s.strip() for s in q["stat_text"].split(";")])
             inputs.append((var, "boolean", "true" if matched else "false"))
         elif q["kind"] == "choice":
             chosen: str | None = None
-            for opt in q["options"]:
-                parts = [p.strip() for p in str(opt).split(";") if p.strip()]
-                if _consume(parts):
-                    chosen = "\n\t".join(parts)
-                    break
+            ov_lines = choice_overrides.get(var)
+            if ov_lines:
+                for opt in q["options"]:
+                    parts = [p.strip() for p in str(opt).split(";") if p.strip()]
+                    if _match_override_option(ov_lines, parts):
+                        chosen = "\n\t".join(parts)
+                        _consume(parts)
+                        break
+            if chosen is None:
+                for opt in q["options"]:
+                    parts = [p.strip() for p in str(opt).split(";") if p.strip()]
+                    if _consume(parts):
+                        chosen = "\n\t".join(parts)
+                        break
             if chosen:
                 inputs.append((var, "string", chosen))
     return inputs, broken_faces
@@ -616,8 +1189,10 @@ def wegame_bundle_to_pob2_xml(
     )
     char_name = strip_inline_markup(str(role.get("name") or "")).strip() or "CN Character"
     level = max(1, min(100, int(role.get("level") or 90)))
+    unmodeled_1_0: list[str] = []
+    renamed_gems_1_0: list[str] = []
     class_name, ascendancy = _resolve_class_and_ascendancy(
-        str(role.get("class_name") or ""), catalog, tree=tree
+        str(role.get("class_name") or ""), catalog, tree=tree, unmodeled_1_0=unmodeled_1_0
     )
 
     cls_info = tree.get_class(class_name) if tree is not None else None
@@ -627,7 +1202,7 @@ def wegame_bundle_to_pob2_xml(
     asc_id = asc_info.ascendancy_id if asc_info is not None else 0
     asc_internal = (asc_info.internal_id or "") if asc_info is not None else ""
     tree_version = tree.tree_version if tree is not None else ""
-    jewel_slots = tree.jewel_slots if tree is not None else JEWEL_SLOTS_0_5
+    jewel_slots = tree.jewel_slots if tree is not None else DEFAULT_JEWEL_SLOTS
 
     tt = (
         ((bundle.get("talentTree") or {}).get("talent_tree") or {})
@@ -636,19 +1211,36 @@ def wegame_bundle_to_pob2_xml(
     )
     raw_hashes = [int(h) for h in (tt.get("hashes") or []) if isinstance(h, (int, float))]
     specs = tt.get("specialisations") if isinstance(tt.get("specialisations"), Mapping) else {}
-    ws1_nodes = [int(h) for h in (specs.get("set1") or []) if isinstance(h, (int, float))]
-    ws2_nodes = [int(h) for h in (specs.get("set2") or []) if isinstance(h, (int, float))]
-    all_tree_nodes = list(dict.fromkeys([*raw_hashes, *ws1_nodes, *ws2_nodes]))
+    set_nodes = {
+        ws: [int(h) for h in specs.get(f"set{ws}") or [] if isinstance(h, (int, float))]
+        for ws in WEAPON_SETS
+    }
+    raw_skill_overrides = (
+        tt.get("skill_overrides") if isinstance(tt.get("skill_overrides"), Mapping) else {}
+    )
+    (
+        tree_hashes,
+        set_nodes,
+        confirmed_quest_vars,
+        choice_override_stats,
+        present_choice_quests,
+        untranslated_choice_overrides,
+    ) = _extract_wegame_quest_passives(raw_hashes, set_nodes, raw_skill_overrides)
+    all_tree_nodes, set_nodes = passive_allocations(tree, tree_hashes, set_nodes, unmodeled_1_0)
 
     str_nodes: list[str] = []
     dex_nodes: list[str] = []
     int_nodes: list[str] = []
     custom_override_mods: list[str] = []
-    for raw_nid, ov in (tt.get("skill_overrides") or {}).items():
+    for raw_nid, ov in raw_skill_overrides.items():
         if not isinstance(ov, Mapping):
             continue
         nid_str = str(raw_nid).strip()
         if not nid_str.isdigit():
+            continue
+        if int(nid_str) in _WEGAME_QUEST_PASSIVES_BY_HASH:
+            continue
+        if tree is not None and tree.nodes and int(nid_str) not in tree.nodes:
             continue
         ov_id = str(ov.get("id") or "").lower()
         if (ov.get("grantedStrength") or 0) > 0 or "generic_attribute_strength" in ov_id:
@@ -668,27 +1260,14 @@ def wegame_bundle_to_pob2_xml(
     tree_socket_bindings: list[tuple[int, int]] = []
     next_item_id = 1
 
-    inv_map = {
-        "Weapon": "Weapon 1",
-        "Offhand": "Weapon 2",
-        "Weapon2": "Weapon 1 Swap",
-        "Offhand2": "Weapon 2 Swap",
-        "Helm": "Helmet",
-        "BodyArmour": "Body Armour",
-        "Gloves": "Gloves",
-        "Boots": "Boots",
-        "Amulet": "Amulet",
-        "Ring": "Ring 1",
-        "Ring2": "Ring 2",
-        "Belt": "Belt",
-    }
     used_flasks: set[str] = set()
     used_charms: set[str] = set()
-    ws1_spirit = 0
-    ws2_spirit = 0
+    weapon_spirit = dict.fromkeys(WEAPON_SETS, 0)
     shared_spirit = 0
+    triggers = _triggered_skills()
     granted_skill_sources: dict[str, list[tuple[int, str, str, int | None]]] = {}
 
+    base_gaps: list[str] = []
     raw_equips = (bundle.get("equipments") or {}).get("equipments") or []
     for raw_eq in raw_equips:
         if not isinstance(raw_eq, Mapping):
@@ -707,7 +1286,7 @@ def wegame_bundle_to_pob2_xml(
                 slot_bindings.append(("Chakra", cid))
             continue
 
-        rarity, title, base_en = _resolve_equipment_identity(raw_eq, catalog)
+        rarity, title, base_en = _resolve_equipment_identity(raw_eq, catalog, base_gaps)
 
         slot_name: str | None = None
         if inv_id == "Flask":
@@ -724,13 +1303,13 @@ def wegame_bundle_to_pob2_xml(
                     used_flasks.add(cand)
                     slot_name = cand
             if not slot_name:
-                pool = ["Charm 1", "Charm 2", "Charm 3"] if is_charm else ["Flask 1", "Flask 2"]
+                pool = CHARM_SLOTS if is_charm else FLASK_SLOTS
                 used = used_charms if is_charm else used_flasks
                 slot_name = next((c for c in pool if c not in used), None)
                 if slot_name:
                     used.add(slot_name)
         else:
-            slot_name = inv_map.get(inv_id)
+            slot_name = INVENTORY_SLOTS.get(inv_id.lower())
         if not slot_name:
             continue
 
@@ -761,15 +1340,16 @@ def wegame_bundle_to_pob2_xml(
                 defence_headers.append(f"Evasion: {n_val}")
             elif pname in {"能量护盾", "Energy Shield"} and n_val > 0:
                 defence_headers.append(f"Energy Shield: {n_val}")
-            elif pname in {"符文结界", "结界", "Runic Ward", "Ward"} and n_val > 0:
+            elif pname in {"符文结界", "符文結界", "符文保護", "Runic Ward"} and n_val > 0:
+                defence_headers.append(f"Runic Ward: {n_val}")
+            elif pname in {"结界", "結界", "Ward"} and n_val > 0:
                 defence_headers.append(f"Ward: {n_val}")
             elif (pname in {"精魂", "Spirit"} or prop.get("type") == 25) and n_val > 0:
                 spirit_prop = n_val
 
-        if slot_name in {"Weapon 1", "Weapon 2"}:
-            ws1_spirit += spirit_prop
-        elif slot_name in {"Weapon 1 Swap", "Weapon 2 Swap"}:
-            ws2_spirit += spirit_prop
+        ws = weapon_set_for_slot(slot_name)
+        if ws:
+            weapon_spirit[ws] += spirit_prop
         else:
             shared_spirit += spirit_prop
 
@@ -780,7 +1360,7 @@ def wegame_bundle_to_pob2_xml(
                 continue
             if _is_socketed_jewel(si):
                 eq_jewel_idx += 1
-                j_rar, j_title, j_base = _resolve_equipment_identity(si, catalog)
+                j_rar, j_title, j_base = _resolve_equipment_identity(si, catalog, base_gaps)
                 j_imp = _extract_mod_lines(si.get("implicitMods"))
                 j_exp = _extract_mod_lines(si.get("explicitMods"))
                 j_lines = [
@@ -815,13 +1395,17 @@ def wegame_bundle_to_pob2_xml(
 
         rune_mod_lines = _extract_mod_lines(raw_eq.get("runeMods"), prefix_tag="{enchant}{rune}")
         enchant_lines = _extract_mod_lines(raw_eq.get("enchantMods"), prefix_tag="{enchant}")
-        implicit_lines = _extract_mod_lines(raw_eq.get("implicitMods"))
         eq_granted_skills = _parse_wegame_granted_skills(raw_eq, catalog)
-        existing_lower = {ln.lower() for ln in implicit_lines}
-        for _en_sk, _lvl, grant_line in eq_granted_skills:
-            if grant_line.lower() not in existing_lower:
-                implicit_lines.append(grant_line)
-                existing_lower.add(grant_line.lower())
+        # The structured entry has the level. Drop only duplicate text for the same grant.
+        structured = {name.lower() for name, _, _ in eq_granted_skills}
+        implicit_lines = []
+        for line in _extract_mod_lines(raw_eq.get("implicitMods")):
+            if structured and (match := re.fullmatch(r"Grants Skill: (?:Level \d+ )?(.+)", line)):
+                key = match[1].lower()
+                if (triggers[key].name.lower() if key in triggers else key) in structured:
+                    continue
+            implicit_lines.append(line)
+        implicit_lines.extend(dict.fromkeys(line for _, _, line in eq_granted_skills))
         all_implicits = [*rune_mod_lines, *enchant_lines, *implicit_lines]
 
         explicit_lines = [
@@ -933,6 +1517,8 @@ def wegame_bundle_to_pob2_xml(
                     else:
                         j_explicits.append(clean_ln)
 
+        if j_title == "Megalomaniac" and not j_explicits and not j_implicits and notes is not None:
+            notes.append("WeGame 未返回妄想症（Megalomaniac）的天赋词缀，请在 PoB2 中手动补全。")
         if not radius_header:
             radius_header = unique_jewel_radii.get(j_title) or base_jewel_radii.get(j_base)
 
@@ -962,6 +1548,8 @@ def wegame_bundle_to_pob2_xml(
         if target_nid is not None:
             used_tree_sockets.add(target_nid)
             tree_socket_bindings.append((target_nid, jid))
+        elif notes is not None:
+            notes.append(f"珠宝 {j_title} 的插槽缺失或重复，已保存在物品栏，请手动镶嵌。")
 
     profile_skills = (
         ((bundle.get("roleProfile") or {}).get("skills") or [])
@@ -987,25 +1575,40 @@ def wegame_bundle_to_pob2_xml(
     spectre_ids: list[str] = []
     skill_groups_xml: list[str] = []
     seen_bare_actives: set[str] = set()
+    option_grants = _option_grants()
+    option_names = {name for nid in all_tree_nodes for name in option_grants.get(nid, ())}
+    seen_options: set[tuple[Any, ...]] = set()
     best_group_idx = 1
     best_group_score = -10_000
+    main_grant_set = None
     demanded_spirit = 0
 
     raw_skills = (bundle.get("skills") or {}).get("skills") or []
+    unresolved_links: dict[str, None] = {}
+    rename_map = _get_1_0_gem_reverse_rename_map()
     for raw_sk in raw_skills:
         if not isinstance(raw_sk, Mapping):
             continue
-        primary = _resolve_gem_entry(raw_sk, catalog)
-        if not primary:
-            continue
         sub_raw = [g for g in (raw_sk.get("socketedItems") or []) if isinstance(g, Mapping)]
-        is_item_granted = raw_sk.get("inventoryId") is None
+        group = [raw_sk, *sub_raw]
+        primary = _resolve_gem_entry(
+            raw_sk, catalog, rename_map=rename_map, renamed_gems_1_0=renamed_gems_1_0
+        )
+        if not primary:
+            if unrec := _gem_label(raw_sk):
+                unmodeled_1_0.append(f"unknown_gem:{unrec}")
+            if unrec or sub_raw:
+                unresolved_links[_skill_link_note(group)] = None
+            continue
+        trigger = None if primary[2] else triggers.get(primary[1].lower())
+        is_item_granted = raw_sk.get("inventoryId") is None or trigger is not None
         matched_grant: tuple[int, str, str] | None = None
         if is_item_granted:
             primary_b_lvl, _, _, _ = _extract_gem_level_quality_reservation(
                 raw_sk.get("properties")
             )
-            cands = granted_skill_sources.get(primary[1].lower())
+            grant_name = trigger.name if trigger else primary[1]
+            cands = granted_skill_sources.get(grant_name.lower())
             if cands:
                 pick_i = next(
                     (i for i, (_, _, _, gl) in enumerate(cands) if gl == primary_b_lvl),
@@ -1013,16 +1616,33 @@ def wegame_bundle_to_pob2_xml(
                 )
                 g_iid, g_slot, g_name, _ = cands.pop(pick_i)
                 matched_grant = (g_iid, g_slot, g_name)
-        if not sub_raw and not matched_grant and primary[0] in seen_bare_actives:
-            continue
-        if not sub_raw and not matched_grant:
+        option = not matched_grant and primary[1].casefold() in option_names
+        if not sub_raw and not matched_grant and not option:
+            if primary[0] in seen_bare_actives:
+                continue
             seen_bare_actives.add(primary[0])
+
+        weapon_set = weapon_set_for_slot(matched_grant[1]) if matched_grant else None
+        if option:
+            raw_set = str(raw_sk.get("weaponSet") or raw_sk.get("weapon_set") or "")
+            weapon_set = int(raw_set) if raw_set in ("1", "2", "3") else None
+        links: list[tuple[str, int, int, int]] = []
 
         gem_xml_rows: list[str] = []
         active_names_in_group: list[str] = []
-        for g_pos, g_obj in enumerate([raw_sk, *sub_raw]):
-            resolved = primary if g_pos == 0 else _resolve_gem_entry(g_obj, catalog)
+        incomplete = False
+        for g_pos, g_obj in enumerate(group):
+            resolved = (
+                primary
+                if g_pos == 0
+                else _resolve_gem_entry(
+                    g_obj, catalog, rename_map=rename_map, renamed_gems_1_0=renamed_gems_1_0
+                )
+            )
             if not resolved:
+                incomplete = True
+                if unrec_sub := _gem_label(g_obj):
+                    unmodeled_1_0.append(f"unknown_gem:{unrec_sub}")
                 continue
             gid, name_spec, is_sup, spec_id = resolved
             b_lvl, c_lvl, qual, sp_flat = _extract_gem_level_quality_reservation(
@@ -1035,23 +1655,40 @@ def wegame_bundle_to_pob2_xml(
             if not is_sup:
                 active_names_in_group.append(name_spec)
 
-            attrs = [
-                f"gemId={xml_quoteattr(gid)}",
-                f"nameSpec={xml_quoteattr(name_spec)}",
-                f'level="{b_lvl}"',
-                f'quality="{qual}"',
-                'enabled="true"',
-                'enableGlobal1="true"',
-            ]
-            if c_lvl != 0:
-                attrs.append(f'corruptLevel="{c_lvl}"')
-            if spec_id:
-                attrs.append(f"skillMinion={xml_quoteattr(spec_id)}")
-                attrs.append(f"skillMinionCalcs={xml_quoteattr(spec_id)}")
-            gem_xml_rows.append(f"        <Gem {' '.join(attrs)}/>")
+            if option and g_pos:
+                links.append((gid, b_lvl, c_lvl, qual))
+            effect = None if is_sup else triggers.get(name_spec.lower())
+            skill_id = ""
+            if effect:
+                name_spec = effect.name
+                skill_id = effect.item_skill_id if g_pos == 0 and matched_grant else effect.skill_id
+            gem_xml_rows.append(
+                gem_xml(
+                    name_spec,
+                    b_lvl,
+                    qual,
+                    gem_id="" if effect else gid,
+                    skill_id=skill_id,
+                    enable_global=not effect,
+                    corrupt_level=c_lvl,
+                    minion=spec_id,
+                    note=_gem_note(g_obj),
+                )
+            )
 
-        if not gem_xml_rows:
-            continue
+        if incomplete:
+            unresolved_links[_skill_link_note(group)] = None
+
+        if option and not incomplete:
+            key = (
+                primary[0],
+                weapon_set,
+                raw_sk.get("slot") or raw_sk.get("inventoryId"),
+                tuple(sorted(links)),
+            )
+            if key in seen_options:
+                continue
+            seen_options.add(key)
 
         # Pick best active skill index within this socket group (e.g. Comet inside Meta trigger)
         main_active_idx = 1
@@ -1089,113 +1726,116 @@ def wegame_bundle_to_pob2_xml(
         if g_score > best_group_score:
             best_group_score = g_score
             best_group_idx = cur_group_idx
+            main_grant_set = weapon_set if matched_grant else None
 
-        skill_attrs = [
-            'enabled="true"',
-            f'mainActiveSkill="{main_active_idx}"',
-            f'mainActiveSkillCalcs="{main_active_idx}"',
-        ]
+        source = None
+        slot = None
         if matched_grant:
-            g_iid, g_slot, g_name = matched_grant
-            skill_attrs.append(f"source={xml_quoteattr(f'Item:{g_iid}:{g_name}')}")
-            skill_attrs.append(f"slot={xml_quoteattr(g_slot)}")
-            if g_slot in {"Weapon 1", "Weapon 2"}:
-                skill_attrs.extend(['set1="true"', 'set2="false"'])
-            elif g_slot in {"Weapon 1 Swap", "Weapon 2 Swap"}:
-                skill_attrs.extend(['set1="false"', 'set2="true"'])
+            g_iid, slot, g_name = matched_grant
+            source = f"Item:{g_iid}:{g_name}"
         skill_groups_xml.append(
-            f"      <Skill {' '.join(skill_attrs)}>\n"
-            + "\n".join(gem_xml_rows)
-            + "\n      </Skill>"
+            skill_xml(
+                gem_xml_rows,
+                main_active=main_active_idx,
+                source=source,
+                slot=slot,
+                weapon_set=weapon_set,
+            )
         )
 
-    use_second_ws = ws2_spirit > ws1_spirit and demanded_spirit > (100 + shared_spirit + ws1_spirit)
+    active_ws = main_grant_set or 1
+    if not main_grant_set and demanded_spirit > 100 + shared_spirit + weapon_spirit[1]:
+        active_ws = max(WEAPON_SETS, key=weapon_spirit.__getitem__)
 
     raw_quests = [str(q) for q in (tt.get("quest_stats") or []) if str(q).strip()]
-    quest_inputs, broken_faces = _quest_config_inputs(raw_quests, catalog.quests)
-
-    xml_lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        "<PathOfBuilding2>",
-        f'  <Build level="{level}" targetVersion="0_1" className={xml_quoteattr(class_name)} '
-        f"ascendClassName={xml_quoteattr(ascendancy)} characterName={xml_quoteattr(char_name)} "
-        f'mainSocketGroup="{best_group_idx}" characterLevelAutoMode="false">',
-    ]
-    for sid in spectre_ids:
-        xml_lines.append(f"    <Spectre id={xml_quoteattr(sid)}/>")
-    xml_lines.append("  </Build>")
-
-    xml_lines.append('  <Config activeConfigSet="1">')
-    xml_lines.append('    <ConfigSet id="1">')
-    for q_var, q_kind, q_val in quest_inputs:
-        if q_kind == "boolean":
-            xml_lines.append(f'      <Input name={xml_quoteattr(q_var)} boolean="{q_val}"/>')
-        else:
-            xml_lines.append(
-                f"      <Input name={xml_quoteattr(q_var)} string={xml_quoteattr(q_val)}/>"
-            )
-    if custom_override_mods:
-        joined_custom = "\n".join(custom_override_mods)
-        xml_lines.append(f'      <Input name="customMods" string={xml_quoteattr(joined_custom)}/>')
-    if broken_faces is not None:
-        xml_lines.append(
-            f'      <Placeholder name="configBossFaceBroken" number="{broken_faces}"/>'
-        )
-    xml_lines.append("    </ConfigSet>")
-    xml_lines.append("  </Config>")
-
-    ws_bool = "true" if use_second_ws else "false"
-    xml_lines.append(f'  <Items activeItemSet="1" useSecondWeaponSet="{ws_bool}">')
-    for iid, raw_txt in item_records:
-        xml_lines.append(f'    <Item id="{iid}">\n{xml_escape(raw_txt)}\n    </Item>')
-    xml_lines.append(f'    <ItemSet id="1" useSecondWeaponSet="{ws_bool}">')
-    for s_nm, iid in slot_bindings:
-        xml_lines.append(f'      <Slot name={xml_quoteattr(s_nm)} itemId="{iid}"/>')
-    xml_lines.append("    </ItemSet>")
-    xml_lines.append("  </Items>")
-
-    xml_lines.append('  <Skills activeSkillSet="1">')
-    xml_lines.append('    <SkillSet id="1">')
-    xml_lines.extend(skill_groups_xml)
-    xml_lines.append("    </SkillSet>")
-    xml_lines.append("  </Skills>")
-
-    nodes_attr = ",".join(str(n) for n in all_tree_nodes)
-    ws1_attr = ",".join(str(n) for n in ws1_nodes)
-    ws2_attr = ",".join(str(n) for n in ws2_nodes)
-    xml_lines.append('  <Tree activeSpec="1">')
-    spec_ver_attr = f"treeVersion={xml_quoteattr(tree_version)} " if tree_version else ""
-    xml_lines.append(
-        f"    <Spec {spec_ver_attr}classId=\"{cls_idx}\" ascendClassId=\"{asc_id}\" "
-        f'classInternalId="{cls_internal}" ascendancyInternalId={xml_quoteattr(asc_internal)} '
-        f'nodes="{nodes_attr}" weaponSet1Nodes="{ws1_attr}" weaponSet2Nodes="{ws2_attr}">'
+    quest_inputs, broken_faces = _quest_config_inputs(
+        raw_quests,
+        catalog.quests,
+        confirmed_vars=confirmed_quest_vars,
+        choice_override_stats=choice_override_stats,
     )
-    if ws1_nodes:
-        xml_lines.append(f'      <WeaponSet1 nodes="{ws1_attr}"/>')
-    if ws2_nodes:
-        xml_lines.append(f'      <WeaponSet2 nodes="{ws2_attr}"/>')
-    if tree_socket_bindings:
-        xml_lines.append("      <Sockets>")
-        for nid, iid in tree_socket_bindings:
-            xml_lines.append(f'        <Socket nodeId="{nid}" itemId="{iid}"/>')
-        xml_lines.append("      </Sockets>")
-    if str_nodes or dex_nodes or int_nodes:
-        xml_lines.append("      <Overrides>")
-        xml_lines.append(
-            f'        <AttributeOverride strNodes="{",".join(str_nodes)}" '
-            f'dexNodes="{",".join(dex_nodes)}" intNodes="{",".join(int_nodes)}"/>'
+    resolved_choice_vars = {var for var, typ, _val in quest_inputs if typ == "string"}
+    for var, ov_lines in choice_override_stats.items():
+        if var not in resolved_choice_vars:
+            custom_override_mods.extend(ov_lines)
+    unresolved_choice_quests = [
+        q
+        for q in present_choice_quests
+        if q.config_var not in resolved_choice_vars and q.config_var not in choice_override_stats
+    ]
+
+    if custom_override_mods:
+        quest_inputs.append(("customMods", "string", "\n".join(custom_override_mods)))
+    author_notes = []
+    if isinstance(bundle.get("notes"), str):
+        author_notes.extend(_note_text(line) for line in bundle["notes"].splitlines())
+    if unresolved_links:
+        author_notes.extend(("WeGame 未完整导入的技能连接", *unresolved_links))
+    if unresolved_choice_quests:
+        labels = ", ".join(q.name for q in unresolved_choice_quests)
+        author_notes.append(
+            f"WeGame 未返回以下剧情多选奖励的具体选项（请在 PoB2 配置页核对）：{labels}"
         )
-        xml_lines.append("      </Overrides>")
-    xml_lines.append("    </Spec>")
-    xml_lines.append("  </Tree>")
-    xml_lines.append("</PathOfBuilding2>")
+    if untranslated_choice_overrides:
+        author_notes.append(
+            "WeGame 剧情多选奖励存在未翻译词缀（请核对配置页）："
+            + " / ".join(dict.fromkeys(untranslated_choice_overrides))
+        )
+    text = "\n".join(author_notes)
+    xml = serialize_pob2_xml(
+        level=level,
+        class_name=class_name,
+        ascendancy=ascendancy,
+        character_name=char_name,
+        main_group=best_group_idx,
+        spectres=spectre_ids,
+        config=config_xml(quest_inputs, broken_faces),
+        # talent_tree.quest_stats supplies the rewards. Missing stats give no proof of completion.
+        preserve_quest_rewards=True,
+        items=items_xml(item_records, slot_bindings, active_ws),
+        skills=skill_groups_xml,
+        tree=tree_xml(
+            version=tree_version,
+            class_id=cls_idx,
+            ascendancy_id=asc_id,
+            class_internal=str(cls_internal),
+            ascendancy_internal=asc_internal,
+            nodes=all_tree_nodes,
+            weapon_sets=set_nodes,
+            sockets=tree_socket_bindings,
+            attributes=(str_nodes, dex_nodes, int_nodes),
+        ),
+        unmodeled=unmodeled_1_0,
+        renamed_gems=renamed_gems_1_0,
+        author_notes=text if len(text) <= 8192 else text[:8191] + "…",
+    )
 
     if notes is not None:
         notes.append(
             "已直接从 WeGame 公开角色分享读取装备、天赋、珠宝与技能。"
             "游戏公开接口不返回持续精魂技能的右键开关状态，默认全部开启；若未保留精魂为负，请关闭备用的持续增益。"
         )
-    return "\n".join(xml_lines), char_name
+        if base_gaps:
+            notes.append(
+                "以下装备底材未能精确匹配，基底隐式词缀可能不准确：" + "、".join(base_gaps)
+            )
+        if unmodeled_1_0:
+            notes.append(
+                "包含本地 PoB2 暂未原生建模的 1.0 元素（已自动安全回退）："
+                + "、".join(dict.fromkeys(unmodeled_1_0))
+            )
+        if unresolved_choice_quests:
+            labels = "、".join(q.name for q in unresolved_choice_quests)
+            notes.append(
+                "WeGame 未返回以下剧情多选奖励的具体选择"
+                f"（未自动猜测，请在 PoB2 Config 页核对）：{labels}。"
+            )
+        if untranslated_choice_overrides:
+            notes.append(
+                "以下剧情多选奖励词缀未能自动翻译，请在 PoB2 Config 页核对："
+                + "、".join(dict.fromkeys(untranslated_choice_overrides))
+            )
+    return xml, char_name
 
 
 def wegame_bundle_to_pob2_code(

@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import Field
 
+from poe2brain._subprocess import windows_no_window_kwargs
 from poe2brain.config import POE2_PATCH, REPO_ROOT, get_gamedata_db_path
 from poe2brain.models.common import Poe2Model
 
@@ -29,10 +30,19 @@ GAMEDATA_TABLES: tuple[str, ...] = (
     "quest_rewards",
     "zh_build_names",
     "entity_names",
+    "entity_names_i18n",
     "zh_item_modifiers",
-    "reference_crafting_prices",
     "knowledge_fts",
     "knowledge_cjk_fts",
+)
+
+OPTIONAL_GAMEDATA_TABLES: tuple[str, ...] = (
+    "patch_1_0_deltas",
+    "passive_nodes",
+    "atlas_nodes",
+    "campaign_areas",
+    "passive_tree_classes",
+    "anoints",
 )
 
 
@@ -47,7 +57,7 @@ class GamedataHealth(Poe2Model):
 
 
 class GamedataDB:
-    """Read-only SQLite + FTS5 connection wrapper for PoE2 0.5.5 gamedata."""
+    """Read-only SQLite + FTS5 connection wrapper for PoE2 gamedata."""
 
     def __init__(
         self,
@@ -93,6 +103,7 @@ class GamedataDB:
             [sys.executable, str(self.sync_script), "--out", str(self.db_path)],
             cwd=str(REPO_ROOT),
             check=True,
+            **windows_no_window_kwargs(),
         )
 
     @property
@@ -118,12 +129,40 @@ class GamedataDB:
         rows = self.query_all("SELECT key, value FROM meta")
         return {str(r["key"]): str(r["value"]) for r in rows}
 
+    def has_table(self, table_name: str) -> bool:
+        row = self.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        )
+        return row is not None
+
+    def get_patch_1_0_deltas(
+        self,
+        *,
+        entity_type: str | None = None,
+    ) -> list[sqlite3.Row] | None:
+        """Read optional `patch_1_0_deltas` rows from SQLite, or `None` if table is absent."""
+        if not self.has_table("patch_1_0_deltas"):
+            return None
+        if entity_type:
+            return self.query_all(
+                "SELECT * FROM patch_1_0_deltas WHERE entity_type = ? ORDER BY id ASC",
+                (entity_type,),
+            )
+        return self.query_all(
+            "SELECT * FROM patch_1_0_deltas ORDER BY entity_type ASC, id ASC"
+        )
+
     def health_check(self) -> GamedataHealth:
         meta = self.get_meta()
         counts: dict[str, int] = {}
         for table in GAMEDATA_TABLES:
             row = self.query_one(f"SELECT COUNT(*) AS c FROM {table}")
             counts[table] = int(row["c"]) if row is not None else 0
+        for opt_table in OPTIONAL_GAMEDATA_TABLES:
+            if self.has_table(opt_table):
+                row = self.query_one(f"SELECT COUNT(*) AS c FROM {opt_table}")
+                counts[opt_table] = int(row["c"]) if row is not None else 0
 
         patch = meta.get("patch", "")
         client_version = meta.get("client_version", "")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""Data-driven Patch 0.5.5 (Forbidden Rites) Atlas & league-start farming strategy engine.
+"""Data-driven PoE2 Atlas & league-start farming strategy engine.
 
 Derives live market liquidity, top liquid drops, 7-day momentum, and entry ticket costs
 dynamically from `EconomyService` category snapshots (zero hardcoded item prices or cherry-picked
@@ -50,6 +50,7 @@ class _FarmingLoopSpec:
     creator_archetype: str
     execution_steps: tuple[str, ...]
     recommended_commands: tuple[str, ...]
+    atlas_keywords: tuple[str, ...] = ()
     requires_non_negative_iir: bool = False
     requires_negative_iir: bool = False
     penalizes_es_bypass: bool = False
@@ -59,6 +60,7 @@ class _FarmingLoopSpec:
 _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
     _FarmingLoopSpec(
         id="fortress_atlas_rush",
+        atlas_keywords=("tablet", "waystone"),
         name="Origins of Divinity Fortress Rush (Atlas Unlocks + Tablet Flipping)",
         zh_name="起源要塞速推（开异界天赋 + 卖多余碑牌/换界石）",
         category="progression",
@@ -87,22 +89,27 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
         iir_guidance="0%–50% IIR is fine — never sacrifice clear speed or resists on Day 1",
         creator_archetype="Day-1 speed-progression standard (Fubgun / Zizaran / 某雷)",
         execution_steps=(
-            "Skip slow full-clear mechanics in low tiers; blitz Fortress Towers, Gateways, "
-            "and Enigma Chambers for Atlas Passive Points.",
+            "Skip slow full-clear mechanics in low tiers; blitz Fortress Icon maps "
+            "and Atlas quest objectives to allocate the recreated 75-point Core Atlas "
+            "Tree (old Arbiter fortress auto-complete was removed in 1.0.0).",
             "Target Powerful Map Bosses on the Atlas to guarantee +1 tier Waystone sustain "
             "straight to T15.",
-            "Defeat the Quest Arbiter of Divinity early to auto-complete Fortress sections "
-            "and unlock passive clusters fast.",
+            "Clear League Pinnacle Bosses for 3 Atlas Passive Points each (was 6; "
+            "Expedition unaffected) and watch the 6 single-try Failable Maps "
+            "(The Jade Isles, Sacred Reservoir, Derelict Mansion, Sealed Vault, "
+            "The Patriarch Halls, The Matriarch Halls).",
             "Liquidate early-league excess Tablets, high-tier Waystones, and Boss Fragments "
             "while early demand peaks.",
         ),
         recommended_commands=(
-            "poe2 wiki regex --slot main --min-waystone-drop 120",
+            "poe2 wiki regex --preset waystone_1_0_failable_safe",
+            "poe2 wiki regex --domain waystone --min-waystone-drop 120 --min-pack-size 20",
             "poe2 econ scan --min-volume-divine 5",
         ),
     ),
     _FarmingLoopSpec(
         id="expedition_olroth",
+        atlas_keywords=("expedition",),
         name="Expedition & Olroth's Saga Logbooks (Day 1–3 Consistency King)",
         zh_name="探险炸坟 + 奥洛斯日志（赛季初最稳现金流 + 自制装）",
         category="mapping",
@@ -146,16 +153,20 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
             "to craft high-margin early Rare gear.",
             "Run Olroth's Saga Logbooks for Verisium Remnants, Lineage Gems, and boss "
             "uniques — or bulk-sell Logbooks on Day 1–2.",
+            "PoE2 1.0.0 bugfix: Atlas Passive Tree skills providing increased Chest and "
+            "Strongbox Item Quantity now grant their full stated effect (previously had "
+            "less effect than stated; https://pathofexile2.com/community/post/683).",
         ),
         recommended_commands=(
-            "poe2 wiki regex --slot main --tablet-preset expedition_verisium",
+            "poe2 wiki regex --preset expedition_verisium --min-uses 10",
             "poe2 econ bosses --encounter olroth",
         ),
     ),
     _FarmingLoopSpec(
         id="ritual_wildwood",
-        name="Forbidden Rites Ritual + Sacred Blooms & Viridian Wildwood",
-        zh_name="0.5.5 禁忌秘仪祭坛 + 圣花/翠绿荒林妖精（预兆大奖流）",
+        atlas_keywords=("ritual", "azmeri spirit"),
+        name="Ritual + Sacred Blooms & Viridian Wildwood",
+        zh_name="祭坛 + 圣花/翠绿荒林妖精（预兆大奖流）",
         category="mapping",
         stages=("early", "mid", "endgame"),
         market_categories=("ritual",),
@@ -187,7 +198,7 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
             "100%–125% Player IIR multiplies with Wild Wisps + Area Rarity "
             "for massive currency/unique upgrades"
         ),
-        creator_archetype="0.5.5 Forbidden Rites jackpot loop (poeguy007 / Operator Otter)",
+        creator_archetype="Conquerors of Wraeclast jackpot loop (poeguy007 / Operator Otter)",
         execution_steps=(
             "Apply Sacred Blooms to Atlas clusters and pair them with Ritual Tablets in the "
             "Map Device to multiply Viridian Wildwood Wisp yield.",
@@ -196,9 +207,12 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
             "In Ritual maps, clear the Map Boss altar first so the boss cascades into "
             "subsequent Rituals for maximum Tribute.",
             "Defer top-value live Omens and Sacred Blooms surfaced by the live economy feed.",
+            "PoE2 1.0.0 note: Omen of Chaotic Rarity/Quantity/Monsters/Effectiveness "
+            "are no longer obtainable from Ritual — focus deferrals on live crafting "
+            "and endgame Omens.",
         ),
         recommended_commands=(
-            "poe2 wiki regex --slot main --tablet-preset ritual_nameless",
+            "poe2 wiki regex --preset ritual_nameless --min-uses 10",
             "poe2 econ bosses --encounter king",
         ),
         requires_non_negative_iir=True,
@@ -206,6 +220,7 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
     ),
     _FarmingLoopSpec(
         id="breach_speed",
+        atlas_keywords=("breach",),
         name="Breach Speed-Mapping (Catalysts, Breach Rings & Xesht)",
         zh_name="裂隙极速清图（催化剂 + 裂隙戒指 + 裂隙石）",
         category="mapping",
@@ -245,7 +260,7 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
             "crafters; run or sell Breachstones based on live boss EV.",
         ),
         recommended_commands=(
-            "poe2 wiki regex --slot main --tablet-preset breach_juice",
+            "poe2 wiki regex --preset breach_juice --min-uses 10",
             "poe2 econ bosses --encounter xesht",
         ),
         requires_non_negative_iir=True,
@@ -289,9 +304,12 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
             "Time-Lost Jewels and Royal/Arcanist chests.",
             "Scale to >=120% increased Quantity of Relics dropped by Monsters so Zarokh "
             "drops double Unique Relics.",
+            "PoE2 1.0.0 warning: Damage dealt to Ward now causes Honour loss in the "
+            "Trial of the Sekhemas.",
         ),
         recommended_commands=(
-            "poe2 wiki regex --relic-preset sekhema_starter",
+            "poe2 wiki regex --preset relic_sekhema_1_0_honour",
+            "poe2 wiki regex --preset sekhema_starter",
             "poe2 econ bosses --encounter sekhema",
         ),
         honour_sensitive=True,
@@ -337,6 +355,7 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
     ),
     _FarmingLoopSpec(
         id="delirium_simulacrum",
+        atlas_keywords=("delirium", "simulacrum"),
         name="Delirium Fog & Liquid Emotions (Waystone Instilling + Simulacrum)",
         zh_name="惊悸迷雾 + 浓缩情绪（地图附魔 + 梦魇拟像）",
         category="mapping",
@@ -372,9 +391,11 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
         creator_archetype="Low-input steady density farmer (TranePanos / StonerMJW)",
         execution_steps=(
             "Run Delirium Tablets on linear layouts to push Delirium reward tiers quickly.",
-            "Check 3-to-1 Reforging Bench Liquid Emotion upgrades (`poe2 econ arbitrage`) "
+            "Check 3-to-1 Forgemaster's Bench Liquid Emotion upgrades (`poe2 econ arbitrage`) "
             "before selling raw emotions on Alva.",
             "Sell Simulacrums in bulk early or farm Kosis/Omniphobia once wave DPS is online.",
+            "PoE2 1.0.0 note: Simulacrum Splinters now drop live during Delirium "
+            "encounters rather than waiting until encounter end.",
         ),
         recommended_commands=(
             "poe2 econ arbitrage --budget 5d --gold 50000",
@@ -383,7 +404,8 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
     ),
     _FarmingLoopSpec(
         id="boss_rush_vaaltemple",
-        name="Boss-Rushing, Citadel Fragments & Fate of the Vaal (Atziri Temple)",
+        atlas_keywords=("map boss", "citadel boss"),
+        name="Boss-Rushing, Citadel Fragments & Vaal Temple (Atziri Temple)",
         zh_name="极速冲王 + 堡垒碎片 + 瓦尔神庙（高单伤速刷门票）",
         category="bossing",
         stages=("early", "mid", "endgame"),
@@ -401,7 +423,7 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
         atlas_master="Doryani",
         atlas_master_nodes=(
             "Disengaged Safeties",
-            "Precursor Terraformer / Fate of the Vaal Temple cluster",
+            "Precursor Terraformer / Vaal Temple cluster",
         ),
         tablet_setup=(
             "Overseer / Irradiated + Temple Precursor Tablets (Vaal Beacons & "
@@ -419,17 +441,23 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
         execution_steps=(
             "Sprint straight to the Map Boss / Vaal Beacon on short layouts; ignore "
             "low-value straggler packs.",
-            "Stack Waystone Drop Chance on Citadel maps to multiply Crisis Fragment drops "
-            "and liquidate sets while Pinnacle demand is peaking.",
-            "Target Fate of the Vaal Temple runs for top live Incursion/Vaal currencies.",
+            "Roll Waystone Drop Chance on the Waystone itself to scale Citadel Crisis "
+            "Fragments and Origin Cradle/Spark — in PoE2 1.0.0, 'increased Waystones "
+            "found in Area' Tablet modifiers NO LONGER scale Boss Fragments "
+            "(https://pathofexile2.com/community/post/683).",
+            "Target Vaal Temple runs for top live Incursion/Vaal currencies.",
+            "PoE2 1.0.0 Abyss note: Amanamu's Void Omens are now chance-based "
+            "(was 100%) and all Abyssal Omens scale with item quantity at lower base "
+            "drop rate.",
         ),
         recommended_commands=(
-            "poe2 wiki regex --slot main --min-waystone-drop 140",
+            "poe2 wiki regex --domain waystone --min-waystone-drop 140",
             "poe2 econ bosses --encounter arbiter",
         ),
     ),
     _FarmingLoopSpec(
         id="negative_rarity_bases",
+        atlas_keywords=("exceptional",),
         name="Negative-Rarity Exceptional & ilvl 82 Crafting-Base Farming",
         zh_name="负稀有度白装底材流（82物等 + 超凡21%品质/3孔工艺底材）",
         category="base_farming",
@@ -473,6 +501,62 @@ _FARMING_LOOPS: tuple[_FarmingLoopSpec, ...] = (
         ),
         requires_negative_iir=True,
     ),
+    _FarmingLoopSpec(
+        id="conquerors_stronghold",
+        atlas_keywords=("invaded cities", "invading citadel boss"),
+        name="Conquerors Stronghold, Atlas Commanders & Faction Castle Sieges",
+        zh_name="瓦尔克拉斯征服者要塞（异界指挥官托管 + 阵营攻城宝库锁词材料）",
+        category="mapping",
+        stages=("early", "mid", "endgame"),
+        market_categories=("map",),
+        market_tokens=(),
+        entry_tokens=(),
+        min_budget_ex=0.0,
+        min_dps=250_000.0,
+        ideal_dps=1_500_000.0,
+        min_ehp=16_000.0,
+        min_phys_max_hit=4_500.0,
+        min_move_speed=1.15,
+        speed_weight=0.60,
+        variance="medium",
+        atlas_master="Varric (Conquerors Stronghold)",
+        atlas_master_nodes=(
+            "Choose one of 3 Conquerors Factions (unique fortress & troops)",
+            "Delegate Atlas Commanders with troops + Waystones",
+        ),
+        tablet_setup=(
+            "Runs alongside standard Atlas mapping; capture faction castles to unlock "
+            "special maps with rewarding modifiers and increased item rarity"
+        ),
+        waystone_tier_plan=(
+            "Feed surplus Waystones to real-time Atlas Commanders while running your "
+            "strongest T15/castle siege maps directly"
+        ),
+        iir_guidance=(
+            "Faction-captured castles grant increased item rarity and special rewarding "
+            "maps without sacrificing combat survivability"
+        ),
+        creator_archetype=(
+            "Conquerors of Wraeclast league loop (real-time Atlas Commanders + Castle Sieges)"
+        ),
+        execution_steps=(
+            "Establish Varric's endgame stronghold and choose one of the three factions, "
+            "each with its own fortress style and unique troops to recruit.",
+            "Assign troops and surplus Waystones to your real-time Atlas Commanders so "
+            "they clear maps and collect rewards in parallel with your active mapping.",
+            "Conquer castles to uncover treasury rooms containing gold, items, and the "
+            "crafting material that reforges unwanted modifiers into random locked "
+            "Fractured modifiers.",
+            "After completing the endgame storyline, join your faction's global siege "
+            "across 100+ castles for increased item rarity, special rewarding maps, and "
+            "faction-held Atlas launch points (https://pathofexile2.com/community/post/683).",
+        ),
+        recommended_commands=(
+            "poe2 wiki regex --preset waystone_1_0_failable_safe",
+            "poe2 wiki regex --domain waystone --min-waystone-drop 120 --min-pack-size 20",
+            "poe2 econ scan --min-volume-divine 5",
+        ),
+    ),
 )
 
 
@@ -486,8 +570,18 @@ def recommend_farming_strategies(
     build_stats: BuildStats | None = None,
     slot_name: str | None = None,
     force_refresh: bool = False,
+    atlas_points: int | None = None,
 ) -> dict[str, Any]:
-    """Rank Patch 0.5.5 league-start & Atlas farming loops dynamically from live economy & PoB2."""
+    """Rank PoE2 league-start & Atlas farming loops dynamically from live economy & PoB2."""
+    if atlas_points is not None:
+        from poe2brain.knowledge.atlas import execute_atlas, load_atlas_nodes
+        from poe2brain.knowledge.db import GamedataDB
+
+        if atlas_points < 0:
+            raise ValueError("Atlas points must be non-negative.")
+        with GamedataDB() as db:
+            atlas = load_atlas_nodes(db)
+
     rates = econ.get_reference_rates(league, force_refresh=force_refresh)
     div_ex = max(1.0, float(rates.divine_exalted or 450.0))
 
@@ -718,6 +812,9 @@ def recommend_farming_strategies(
             final_score = round(0.45 * market_score + 0.55 * context_score, 1)
 
         top_item = top_items[0] if top_items else None
+        exec_steps = list(spec.execution_steps)
+        tablet_setup = spec.tablet_setup
+        waystone_plan = spec.waystone_tier_plan
         ranked.append(
             {
                 "id": spec.id,
@@ -731,8 +828,8 @@ def recommend_farming_strategies(
                 "variance": spec.variance,
                 "atlas_master": spec.atlas_master,
                 "atlas_master_nodes": list(spec.atlas_master_nodes),
-                "tablet_setup": spec.tablet_setup,
-                "waystone_tier_plan": spec.waystone_tier_plan,
+                "tablet_setup": tablet_setup,
+                "waystone_tier_plan": waystone_plan,
                 "iir_guidance": spec.iir_guidance,
                 "creator_archetype": spec.creator_archetype,
                 "market_categories": list(spec.market_categories),
@@ -756,10 +853,16 @@ def recommend_farming_strategies(
                 "top_payout_divine": top_item["divine"] if top_item else None,
                 "fit_reasons": fit_reasons,
                 "build_warnings": build_warnings,
-                "execution_steps": list(spec.execution_steps),
+                "execution_steps": exec_steps,
                 "recommended_commands": list(spec.recommended_commands),
             }
         )
+
+        if atlas_points is not None:
+            ranked[-1]["atlas_plan"] = (
+                execute_atlas(atlas, mechanics=spec.atlas_keywords, points=atlas_points)
+                if spec.atlas_keywords else None
+            )
 
     ranked.sort(
         key=lambda r: (r["score"], r["market_score"], r["top_payout_divine"] or 0.0),
@@ -767,6 +870,35 @@ def recommend_farming_strategies(
     )
     for idx, row in enumerate(ranked, start=1):
         row["rank"] = idx
+
+    global_rules = [
+        (
+            "Player IIR sweet spot is ~100–125% (steep diminishing returns past 150%, "
+            "multiplicative with Area Rarity); Day 1 prioritizes clear speed & Atlas points."
+        ),
+        (
+            "Waystone mod count dictates map revives: "
+            "0 mods = 5 revives, 2 mods = 4, 4 mods = 2, 6 mods = 0 revives."
+        ),
+        (
+            "In PoE2, Precursor Tablets plug directly into the Map Device "
+            "(not Lost Towers); Ritual Tablets scale Wildwood Wisps on Sacred Blooms."
+        ),
+        (
+            "PoE2 1.0.0 Endgame: Core Atlas Tree is 75 points (old Arbiter auto-complete "
+            "removed); League Pinnacle Bosses award 3 Atlas points (was 6; Expedition "
+            "unaffected); 6 Failable Maps cannot be retried on death (The Jade Isles, "
+            "Sacred Reservoir, Derelict Mansion, Sealed Vault, The Patriarch Halls, "
+            "The Matriarch Halls)."
+        ),
+        (
+            "PoE2 1.0.0 Tablet & League rules: Crisis Fragments and Origin Cradle/Spark "
+            "scale ONLY with Waystone Drop Chance on Waystones (NOT Tablet Waystone mods); "
+            "Amanamu's Void Omens are chance-based; Ritual Chaotic Omens were removed; "
+            "hideout 3-to-1 bench is the Forgemaster's Bench "
+            "(https://pathofexile2.com/community/post/683)."
+        ),
+    ]
 
     return {
         "patch": POE2_PATCH,
@@ -777,18 +909,5 @@ def recommend_farming_strategies(
         "budget_exalted": round(budget_exalted, 2) if budget_exalted is not None else None,
         "build_profile": build_profile,
         "strategies": ranked,
-        "global_rules": [
-            (
-                "Player IIR sweet spot is ~100–125% (steep diminishing returns past 150%, "
-                "multiplicative with Area Rarity); Day 1 prioritizes clear speed & Atlas points."
-            ),
-            (
-                "Waystone mod count dictates map revives: "
-                "0 mods = 5 revives, 2 mods = 4, 4 mods = 2, 6 mods = 0 revives."
-            ),
-            (
-                "In Patch 0.5.5, Precursor Tablets plug directly into the Map Device "
-                "(not Lost Towers); Ritual Tablets scale Wildwood Wisps on Sacred Blooms."
-            ),
-        ],
+        "global_rules": global_rules,
     }

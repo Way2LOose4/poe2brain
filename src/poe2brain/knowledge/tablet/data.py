@@ -505,8 +505,9 @@ TABLET_REGEX_PRESET_SPECS: dict[str, _RegexPresetSpec] = {
             "TowerRitualChanceForNoCost",
         ),
         description=(
-            "Forbidden Rites Ritual Omen & Nameless jackpot rolling: Omen chance, "
-            "extra Rerolls, Tribute gain, reduced Defer/Reroll costs, and free rerolls."
+            "Ritual Omen & Nameless jackpot rolling: Omen chance, extra Rerolls, Tribute gain, "
+            "reduced Defer/Reroll costs, and free rerolls "
+            "(1.0.0: Ritual Chaotic Omens removed)."
         ),
     ),
     "boss_irradiated": _RegexPresetSpec(
@@ -522,7 +523,8 @@ TABLET_REGEX_PRESET_SPECS: dict[str, _RegexPresetSpec] = {
         ),
         description=(
             "Boss-rush & Irradiated Map Device rolling: Waystone Quantity, Map Boss "
-            "Item Quantity/Rarity/Waystones, Pack Size, and Item Rarity."
+            "Item Quantity/Rarity/Waystones, Pack Size, and Item Rarity "
+            "(1.0.0: Tablet Waystone Quantity does not scale Crisis/Origin Boss Fragments)."
         ),
     ),
     "abyss_farm": _RegexPresetSpec(
@@ -555,7 +557,7 @@ TABLET_REGEX_PRESET_SPECS: dict[str, _RegexPresetSpec] = {
             "TowerIncursionExtraPacksChance",
         ),
         description=(
-            "Fate of the Vaal Temple Tablet rolling: Vaal Beacon Crystal chance, "
+            "Vaal Temple Tablet rolling: Vaal Beacon Crystal chance, "
             "Beacon Unique Boss, Rare Beacon Chests, Beacon Pack Size, and Extra Packs."
         ),
     ),

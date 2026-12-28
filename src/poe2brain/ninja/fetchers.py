@@ -27,16 +27,18 @@ from poe2brain.ninja.scoring import (
     _derive_mobility_and_chase,
     _norm_token,
 )
-from poe2brain.ninja.store import compute_pob_hash, normalize_league_slug, utc_now_iso
-from poe2brain.ninja.xml_inspector import decode_pob2_code_to_xml, inspect_pob2_xml_or_code
-from poe2brain.pob.cn import (
-    cn_export_name,
-    cn_export_url,
-    fetch_wegame_bundle,
-    read_cn_export_code,
-    wegame_bundle_to_pob2_code,
-    wegame_share_code,
+from poe2brain.ninja.store import (
+    POB_AUDIT_FIELDS,
+    compute_pob_hash,
+    normalize_league_slug,
+    utc_now_iso,
 )
+from poe2brain.ninja.xml_inspector import (
+    decode_pob2_code_to_xml,
+    inspect_pob2_xml_or_code,
+    is_non_primary_skill,
+)
+from poe2brain.snapshot_cache import SNAPSHOT_TTL_SECONDS
 
 POENINJA_ORIGIN: str = "https://poe.ninja"
 POENINJA_BUILD_INDEX_URL: str = f"{POENINJA_POE2_BASE_URL}/data/build-index-state"
@@ -46,9 +48,10 @@ POENINJA_CHAR_POB_RAW_URL: str = f"{POENINJA_ORIGIN}/poe2/pob/raw/overview/code"
 POENINJA_SHARE_POB_RAW_BASE_URL: str = f"{POENINJA_ORIGIN}/poe2/pob/raw"
 POENINJA_DICTIONARY_BASE_URL: str = f"{POENINJA_ORIGIN}/api/lookup/poe2/builds/dictionary"
 
-DEFAULT_BUILD_INDEX_TTL_SECONDS: float = 1800.0
-DEFAULT_SNAPSHOT_TTL_SECONDS: float = 900.0
-DEFAULT_CHAR_POB_TTL_SECONDS: float = 1800.0
+
+DEFAULT_BUILD_INDEX_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
+DEFAULT_SNAPSHOT_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
+DEFAULT_CHAR_POB_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
 DEFAULT_DICTIONARY_TTL_SECONDS: float = 86400.0
 DEFAULT_MIN_UNCACHED_CHAR_INTERVAL_SECONDS: float = 1.0
 
@@ -76,6 +79,10 @@ _POBBIN_POB_RE = re.compile(
     r"^https?://(?:www\.)?pobb\.in/(?:u/[^/]+/)?(?:pob/)?([A-Za-z0-9_-]+)(?:/raw)?/?$",
     re.IGNORECASE,
 )
+_PASTEBIN_POB_RE = re.compile(
+    r"^https?://(?:www\.)?pastebin\.com/(?:raw/)?([A-Za-z0-9]+)/?$",
+    re.IGNORECASE,
+)
 _TM_LABEL_RE = re.compile(r"^(hour|day|week|month)-(\d+)$", re.IGNORECASE)
 
 ShareSourceKind = Literal[
@@ -83,7 +90,11 @@ ShareSourceKind = Literal[
     "poeninja_share_pob",
     "poe2db_pob",
     "maxroll_pob",
+    "maxroll_planner",
+    "mobalytics_guide",
+    "d2core_planner",
     "pobbin_pob",
+    "pastebin_pob",
     "poeninja_archived_corpus",
     "wegame_share",
 ]
@@ -111,20 +122,39 @@ def _league_family_specs(
     low = raw.lower()
 
     slug_norm = _norm_token(raw)
-    if slug_norm in ("forbiddenrites", "scforbiddenrites"):
-        raw, low = "Forbidden Rites", "forbidden rites"
-    elif slug_norm in ("forbiddenriteshc", "hcforbiddenrites"):
-        raw, low = "HC Forbidden Rites", "hc forbidden rites"
-    elif slug_norm in ("forbiddenritesssf", "ssfforbiddenrites"):
-        raw, low = "SSF Forbidden Rites", "ssf forbidden rites"
-    elif slug_norm in ("forbiddenriteshcssf", "hcssfforbiddenrites"):
-        raw, low = "HC SSF Forbidden Rites", "hc ssf forbidden rites"
+    default_slug = _norm_token(DEFAULT_LEAGUE)
+    if slug_norm in (default_slug, f"sc{default_slug}"):
+        raw, low = DEFAULT_LEAGUE, DEFAULT_LEAGUE.lower()
+    elif slug_norm in (f"{default_slug}hc", f"hc{default_slug}"):
+        raw, low = f"HC {DEFAULT_LEAGUE}", f"hc {DEFAULT_LEAGUE.lower()}"
+    elif slug_norm in (f"{default_slug}ssf", f"ssf{default_slug}"):
+        raw, low = f"SSF {DEFAULT_LEAGUE}", f"ssf {DEFAULT_LEAGUE.lower()}"
+    elif slug_norm in (f"{default_slug}hcssf", f"hcssf{default_slug}"):
+        raw, low = f"HC SSF {DEFAULT_LEAGUE}", f"hc ssf {DEFAULT_LEAGUE.lower()}"
 
-    is_hc = low.startswith("hc ") or "hardcore" in low or low.endswith("hc")
+    is_hc = (
+        low.startswith(("hc ", "hc-", "hcssf ", "hcssf-", "hc-ssf-"))
+        or "hardcore" in low
+        or low.endswith("hc")
+        or slug_norm.startswith(("hc", "hcssf"))
+    )
     is_ssf = "ssf" in low
 
     base = raw
-    for prefix in ("HC SSF ", "HCSSF ", "SSF HC ", "HC ", "Hardcore SSF ", "Hardcore ", "SSF "):
+    for prefix in (
+        "HC SSF ",
+        "HC-SSF-",
+        "HCSSF ",
+        "HCSSF-",
+        "SSF HC ",
+        "SSF-HC-",
+        "HC ",
+        "HC-",
+        "Hardcore SSF ",
+        "Hardcore ",
+        "SSF ",
+        "SSF-",
+    ):
         if base.lower().startswith(prefix.lower()):
             base = base[len(prefix) :].strip()
             break
@@ -292,9 +322,9 @@ def get_snapshot_state(
     *,
     force_refresh: bool = False,
 ) -> NinjaSnapshotStateReport:
-    """Query live `build-index-state` (`30m` TTL) + `snapshot-versions` (`15m` TTL)
-    across `Forbidden Rites`, `HC Forbidden Rites`, `SSF Forbidden Rites`, and
-    `HC SSF Forbidden Rites`.
+    """Query live `build-index-state` + `snapshot-versions`
+    across `Conquerors of Wraeclast`, `HC Conquerors of Wraeclast`,
+    `SSF Conquerors of Wraeclast`, and `HC SSF Conquerors of Wraeclast`.
     """
     req_mode, family = _league_family_specs(league)
     notes: list[str] = []
@@ -317,6 +347,8 @@ def get_snapshot_state(
                     if lurl:
                         index_by_url[lurl.lower()] = row
     except httpx.HTTPError as exc:
+        if force_refresh:
+            raise
         notes.append(f"poe.ninja build-index-state unreachable ({type(exc).__name__}).")
 
     modes_out: dict[str, NinjaSnapshotInfo] = {}
@@ -380,6 +412,8 @@ def get_snapshot_state(
                             str(lbl) for lbl in sv0["timeMachineLabels"] if lbl
                         )
         except httpx.HTTPError as exc:
+            if force_refresh:
+                raise
             notes.append(
                 f"snapshot-versions ({league_url}) unreachable ({type(exc).__name__}); "
                 f"using default overview slug {default_snap!r}."
@@ -423,11 +457,9 @@ def refresh_live_top_records(
         return []
     notes: list[str] = []
     primary_snap = snap_report.primary
-    ov_slug = (
-        primary_snap.snapshot_name
-        or snap_report.modes["sc_trade"].snapshot_name
-        or "forbidden-rites"
-    )
+    ov_slug = primary_snap.snapshot_name or re.sub(
+        r"[^a-z0-9]+", "-", primary_snap.league_name.lower()
+    ).strip("-")
     n_refresh = min(refresh_live_top, len(top_records))
     for i in range(n_refresh):
         cand = top_records[i]
@@ -443,18 +475,41 @@ def refresh_live_top_records(
                 force_refresh=force_refresh,
             )
             insp = inspect_pob2_xml_or_code(live_code)
+            live_hash = compute_pob_hash(live_code)
+            if live_hash != (cand.get("pob_hash") or compute_pob_hash(cand.get("pob_code"))):
+                for field in POB_AUDIT_FIELDS:
+                    cand.pop(field, None)
+                cand["chaos_immune"] = False
             cand.update(
                 {
                     "class_name": insp.class_name,
                     "ascendancy_name": insp.ascendancy_name,
                     "level": insp.level,
-                    "main_skill": insp.main_skill or cand.get("main_skill"),
+                    "main_skill": insp.main_skill,
                     "active_skills": insp.active_skills,
                     "support_gems": insp.support_gems,
                     "unique_items": insp.unique_items,
                     "weapon_types": insp.weapon_types,
                     "keystones": insp.keystones,
                     "ascendancy_notables": insp.ascendancy_notables,
+                    "passive_notables": list(
+                        dict.fromkeys(
+                            [
+                                *insp.passive_notables,
+                                *insp.ascendancy_notables,
+                                *insp.class_notables,
+                            ]
+                        )
+                    ),
+                    "skill_groups": [
+                        {
+                            "is_main_group": g.is_main_group,
+                            "active_skill": g.active_skill,
+                            "active_gems": list(g.active_gems),
+                            "support_gems": list(g.support_gems),
+                        }
+                        for g in insp.skill_groups
+                    ],
                     "anoints": insp.anoints,
                     "total_dps": insp.total_dps,
                     "combined_dps": insp.combined_dps,
@@ -466,7 +521,7 @@ def refresh_live_top_records(
                     "mana": insp.mana,
                     "spirit": insp.spirit,
                     "fetched_at": utc_now_iso(),
-                    "pob_hash": compute_pob_hash(live_code),
+                    "pob_hash": live_hash,
                     "pob_code": live_code,
                     "source": "poeninja_live_pob",
                     "live_refreshed": True,
@@ -794,11 +849,20 @@ def resolve_multi_site_pob_url(
     force_refresh: bool = False,
     notes: list[str],
 ) -> tuple[ShareSourceKind, str, str, str | None, str | None] | None:
-    """Resolve share URLs (`wegame`, `poe.ninja/pob`, CN export, `poe2db`, `maxroll`, `pobb.in`).
+    """Resolve WeGame, poe.ninja/pob, CN export, PoE2DB, Maxroll, pobb.in, and Pastebin URLs.
 
     Returns `(source_kind, resolved_url, pob_code, resolved_acct, resolved_char)` or `None`
     if `raw_input` is not a recognized share URL.
     """
+    from poe2brain.pob.cn import (
+        cn_export_name,
+        cn_export_url,
+        fetch_wegame_bundle,
+        read_cn_export_code,
+        wegame_bundle_to_pob2_code,
+        wegame_share_code,
+    )
+
     wg_code = wegame_share_code(raw_input)
     if wg_code:
         resolved_url = f"https://www.wegame.com.cn/helper/poe2/#/share/{wg_code}"
@@ -875,7 +939,36 @@ def resolve_multi_site_pob_url(
         )
         return ("pobbin_pob", resolved_url, pob_code, None, None)
 
+    m_pastebin = _PASTEBIN_POB_RE.match(clean_url_no_qs)
+    if m_pastebin:
+        paste_id = m_pastebin.group(1)
+        resolved_url = f"https://pastebin.com/raw/{paste_id}"
+        pob_code = svc._cached_get_text(
+            resolved_url,
+            pace_on_miss=False,
+            browser_url=f"https://pastebin.com/{paste_id}",
+            force_refresh=force_refresh,
+        )
+        return ("pastebin_pob", resolved_url, pob_code, None, None)
+
+    from poe2brain.pob.guide_importers import import_guide_url, is_supported_guide_url
+
+    if is_supported_guide_url(raw_input):
+        guide_res = import_guide_url(raw_input, http_client=svc.http_client)
+        notes.extend(guide_res.notes)
+        return (
+            guide_res.source_kind,
+            guide_res.resolved_url,
+            guide_res.pob_code,
+            None,
+            guide_res.build_name,
+        )
+
     return None
+
+
+_LIVE_CAMPAIGN_SOURCES = frozenset({"poeninja_live_pob", "poeninja_archived_corpus"})
+_CAMPAIGN_DONE_LEVEL = 65
 
 
 def fetch_character(
@@ -891,12 +984,15 @@ def fetch_character(
     audit: bool = False,
     force_refresh: bool = False,
 ) -> NinjaCharacterImport:
-    """Fetch a PoE2 character or shared build (`poe.ninja`, `poe2db`, `maxroll`, `pobb.in`),
-    inspect its `<PathOfBuilding2>` XML, and optionally load + audit it inside `Pob2Bridge`.
+    """Fetch a PoE2 character or build from poe.ninja, PoE2DB, Maxroll, pobb.in, or Pastebin.
+
+    Inspect its `<PathOfBuilding2>` XML and optionally load and audit it inside `Pob2Bridge`.
     """
     raw_input = account_or_url.strip()
     if not raw_input:
         raise ValueError("account_or_url cannot be empty")
+    from poe2brain.pob.cn import wegame_share_code
+
     svc._assert_not_protected_url(raw_input)
 
     notes: list[str] = []
@@ -975,6 +1071,14 @@ def fetch_character(
             timemachine=resolved_tm,
             force_refresh=force_refresh,
         )
+        profile_hint = ""
+        if status_try == 404 and m_prof:
+            profile_hint = (
+                "Personal poe.ninja /poe2/profile/ pages may require your signed-in browser. "
+                "Copy the PoB2 import code from the profile page and run "
+                "`poe2 pob load <code>` to import the current build."
+            )
+            notes.append(profile_hint)
         if code_try is not None:
             pob_code = code_try
         elif status_try == 404 and resolved_tm:
@@ -982,7 +1086,10 @@ def fetch_character(
                 raise LookupError(
                     f"Character {resolved_acct}/{resolved_char} has no snapshot at "
                     f"timemachine={resolved_tm!r} on overview {ov_slug!r} (HTTP 404). "
-                    "Use probe_character_timeline() or pass fallback_nearest_timemachine=True."
+                    + (
+                        profile_hint
+                        or "Use probe_character_timeline() or fallback_nearest_timemachine=True."
+                    )
                 )
             orig_tm = resolved_tm
             nearest_lbl, nearest_code = svc._discover_nearest_timemachine(
@@ -1022,18 +1129,26 @@ def fetch_character(
                     raise LookupError(
                         f"Character {resolved_acct}/{resolved_char} not found at "
                         f"timemachine={orig_tm!r} or nearby snapshots on {ov_slug!r} "
-                        "(HTTP 404)."
+                        "(HTTP 404)." + (f" {profile_hint}" if profile_hint else "")
                     )
         else:
-            fallback = svc._find_corpus_fallback(resolved_acct, resolved_char)
+            fallback = (
+                None
+                if force_refresh
+                else svc._find_corpus_fallback(
+                    resolved_acct, resolved_char, league=disp_league, mode=p_snap.mode
+                )
+            )
             if fallback is not None and fallback.get("pob_code"):
                 pob_code = str(fallback["pob_code"])
                 source_kind = "poeninja_archived_corpus"
                 notes.append(
                     f"Live poe.ninja PoB endpoint returned HTTP 404 for "
                     f"{resolved_acct}/{resolved_char} (private, renamed, or off-ladder); "
-                    f"served archived {DEFAULT_LEAGUE} {POE2_PATCH} corpus snapshot."
+                    f"served archived {disp_league} corpus snapshot."
                 )
+            elif profile_hint:
+                raise LookupError(f"Public poe.ninja ladder returned HTTP 404. {profile_hint}")
             else:
                 raise LookupError(
                     f"Character {resolved_acct}/{resolved_char} not found on poe.ninja "
@@ -1056,13 +1171,32 @@ def fetch_character(
             raise ValueError(
                 f"Unsupported PoE2 character or PoB URL {raw_input!r}. Supported: "
                 "poe.ninja character URLs, (account, character) pairs, poe.ninja/poe2/pob/<id>, "
-                "poe2db.tw/pob/<id>, maxroll.gg/poe2/pob/<id>, and pobb.in/<id>."
+                "poe2db.tw/pob/<id>, maxroll.gg/poe2/pob/<id>, maxroll.gg/poe2/planner/<id>, "
+                "mobalytics.gg/poe-2/builds/<slug>, pobb.in/<id>, and pastebin.com/<id>."
             )
         source_kind, resolved_url, pob_code, resolved_acct, resolved_char = resolved_share
 
     assert pob_code is not None
     xml_text = decode_pob2_code_to_xml(pob_code)
     insp = inspect_pob2_xml_or_code(xml_text)
+    endgame = source_kind in _LIVE_CAMPAIGN_SOURCES and insp.level >= _CAMPAIGN_DONE_LEVEL
+    export_incomplete = endgame and all(is_non_primary_skill(sk) for sk in insp.active_skills)
+    if export_incomplete:
+        notes.insert(
+            0,
+            "export_missing_main_skill: The poe.ninja PoB export for this level "
+            f"{insp.level} character has no primary damage group "
+            f"(exported skills: {', '.join(insp.active_skills[:6]) or 'none'}). "
+            "PoB2 DPS may not describe this build. "
+            "Ask the owner for a PoB code or import your own character via "
+            "poe2_pob_import_character.",
+        )
+
+    if endgame and insp.ascendancy_name and not insp.ascendancy_notables:
+        notes.append(
+            f"export_missing_ascendancy: No {insp.ascendancy_name} notables in the export. "
+            "Verify the tree before using calculated stats."
+        )
 
     pob_stats = None
     dewatered_audit = None
@@ -1073,6 +1207,9 @@ def fetch_character(
         b_svc = svc._ensure_build_service()
         build_label = resolved_char or insp.ascendancy_name or insp.class_name
         pob_stats = b_svc.load_build(xml_text, slot=slot, name=build_label)
+        insp.select_main_skill(pob_stats.main_skill, pob_stats.calculated_skill_group)
+        if not insp.main_skill:
+            notes.append("No exported attack or spell group had positive skill DPS in PoB2.")
         loaded = True
         used_slot = slot
         if audit:
@@ -1084,6 +1221,7 @@ def fetch_character(
         and resolved_char
         and source_kind != "poeninja_archived_corpus"
         and resolved_tm is None
+        and not export_incomplete
     ):
         rec_league = resolved_league or league
         rec_mode, _ = _league_family_specs(rec_league)
@@ -1093,7 +1231,6 @@ def fetch_character(
             "league": rec_league,
             "mode": rec_mode,
             "fetched_at": utc_now_iso(),
-            "audit_patch": POE2_PATCH,
             "source": source_kind,
             "live_refreshed": True,
             "class_name": insp.class_name,
@@ -1106,6 +1243,20 @@ def fetch_character(
             "weapon_types": insp.weapon_types,
             "keystones": insp.keystones,
             "ascendancy_notables": insp.ascendancy_notables,
+            "passive_notables": list(
+                dict.fromkeys(
+                    [*insp.passive_notables, *insp.ascendancy_notables, *insp.class_notables]
+                )
+            ),
+            "skill_groups": [
+                {
+                    "is_main_group": g.is_main_group,
+                    "active_skill": g.active_skill,
+                    "active_gems": list(g.active_gems),
+                    "support_gems": list(g.support_gems),
+                }
+                for g in insp.skill_groups
+            ],
             "anoints": insp.anoints,
             "total_dps": insp.total_dps,
             "combined_dps": insp.combined_dps,
@@ -1127,6 +1278,7 @@ def fetch_character(
             sus = dewatered_audit.sustainable_pinnacle_stats
             wt_record.update(
                 {
+                    "audit_patch": POE2_PATCH,
                     "dewatered_dps": round(float(sus.effective_dps), 2),
                     "dps_inflation_pct": round(float(dewatered_audit.dps_inflation_pct), 2),
                     "dewatered_ehp": round(float(sus.total_ehp), 2),

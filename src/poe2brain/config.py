@@ -4,41 +4,126 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import tempfile
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from poe2brain import __version__
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 _PACKAGE_DATA_DIR: Path = Path(__file__).resolve().parent / "_data"
 _DEV_DATA_DIR: Path = REPO_ROOT / "data"
-BUNDLED_DATA_DIR: Path = _DEV_DATA_DIR if _DEV_DATA_DIR.is_dir() else _PACKAGE_DATA_DIR
+BUNDLED_DATA_DIR: Path = _PACKAGE_DATA_DIR if _PACKAGE_DATA_DIR.is_dir() else _DEV_DATA_DIR
 
-DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", "Forbidden Rites")
-POE2_PATCH: str = os.environ.get("POE2BRAIN_PATCH", "0.5.5")
+_GAMEDATA_DB_VERSION_RE = re.compile(r"^poe2_(\d+(?:\.\d+)*)\.sqlite$")
 
 
-def normalize_league_name(league: str | None) -> str:
+def _gamedata_db_sort_key(path: Path) -> tuple[int, tuple[int, ...], str]:
+    match = _GAMEDATA_DB_VERSION_RE.match(path.name)
+    if match is None:
+        return (0, (), path.name)
+    return (1, tuple(int(part) for part in match.group(1).split(".")), path.name)
+
+
+def get_target_gamedata_db_path(patch: str | None = None) -> Path:
+    """Return the canonical SQLite DB path for writing bundled gamedata (`data/poe2.sqlite`)."""
+    if patch:
+        clean = patch.strip()
+        if clean:
+            return BUNDLED_DATA_DIR / f"poe2_{clean}.sqlite"
+    return BUNDLED_DATA_DIR / "poe2.sqlite"
+
+
+def get_gamedata_db_path() -> Path:
+    unversioned = BUNDLED_DATA_DIR / "poe2.sqlite"
+    if unversioned.is_file():
+        return unversioned
+    env_patch = os.environ.get("POE2BRAIN_PATCH", "").strip()
+    if env_patch:
+        exact = BUNDLED_DATA_DIR / f"poe2_{env_patch}.sqlite"
+        if exact.is_file():
+            return exact
+    candidates = sorted(
+        (p for p in BUNDLED_DATA_DIR.glob("poe2_*.sqlite") if p.is_file()),
+        key=_gamedata_db_sort_key,
+        reverse=True,
+    )
+    return candidates[0] if candidates else unversioned
+
+
+def get_target_gamedata_tree_archive(db_path: Path) -> Path:
+    """Publish alongside this catalog, never to a legacy fallback."""
+    db = db_path.resolve()
+    prefix = "" if db.name == "poe2.sqlite" else f"{db.name}."
+    return db.with_name(f"{prefix}tree_1_0.lua.gz")
+
+
+def get_gamedata_tree_archive(db_path: Path | None = None) -> Path:
+    """Prefer a paired tree. Older installations shipped only one bundled tree."""
+    db = db_path if db_path is not None else get_gamedata_db_path()
+    archive = get_target_gamedata_tree_archive(db)
+    return archive if archive.is_file() else BUNDLED_DATA_DIR / "tree_1_0.lua.gz"
+
+
+def get_gamedata_patch(db_path: Path | None = None) -> str:
+    """Read the active PoE2 gamedata patch from POE2BRAIN_PATCH or SQLite `meta`."""
+    override = os.environ.get("POE2BRAIN_PATCH", "").strip()
+    if override:
+        return override
+    target = db_path if db_path is not None else get_gamedata_db_path()
+    if target.is_file():
+        try:
+            con = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT value FROM meta WHERE key = 'patch'").fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError):
+            pass
+    return "unknown"
+
+
+DEFAULT_PATCH: str = "1.0.0"
+CURRENT_LEAGUE = "Conquerors of Wraeclast"
+CN_LEAGUE = "瓦尔克拉斯征服者"
+DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", CURRENT_LEAGUE)
+POE2_PATCH: str = get_gamedata_patch()
+
+
+def normalize_league_name(league: str | None, *, base: str = DEFAULT_LEAGUE) -> str:
     """Normalize English/Chinese SC, HC, SSF, and HCSSF league shorthands."""
     raw = (league or DEFAULT_LEAGUE).strip()
     if not raw:
         return DEFAULT_LEAGUE
     low = re.sub(r"\s+", " ", raw.lower())
-    base = DEFAULT_LEAGUE
-    if low in ("sc", "softcore", base.lower(), "普通", "赛季", "当前赛季", "禁忌秘仪"):
+    if low in (
+        "sc",
+        "softcore",
+        base.lower(),
+        "普通",
+        "赛季",
+        "当前赛季",
+        CN_LEAGUE,
+        "征服者",
+    ):
         return base
     if low in (
         "hc",
-        "hardcore",
         f"hc {base.lower()}",
         f"hardcore {base.lower()}",
         "专家",
         "专家服",
         "专家模式",
-        "专家 禁忌秘仪",
+        "專家",
+        f"{CN_LEAGUE}（专家）",
+        "专家 瓦尔克拉斯征服者",
+        "专家 征服者",
     ):
         return f"HC {base}"
     if low in ("ssf", f"ssf {base.lower()}", "独狼", "独狼服", "自力", "自力模式"):
@@ -52,11 +137,13 @@ def normalize_league_name(league: str | None) -> str:
         "专家自力",
     ):
         return f"HC SSF {base}"
-    if low in ("standard", "永久", "永久服"):
+    if low in ("standard", "永久", "永久服", "標準模式"):
         return "Standard"
-    if low in ("hardcore standard", "hc standard", "永久专家"):
+    if low in ("hardcore", "hardcore standard", "hc standard", "永久专家", "永久（专家）"):
         return "Hardcore"
     return raw
+
+
 CONTACT_EMAIL: str = "lifan.builds@gmail.com"
 REPO_URL: str = "https://github.com/lifan-builds/poe2brain"
 CN_REPO_URL: str = "https://gitcode.com/lifan-builds/poe2brain"
@@ -83,7 +170,7 @@ DEFAULT_MARKET_SNAPSHOT_MANIFEST_URL: str = (
 
 LUAJIT_COMMIT: str = "2460b3ff93a1c955de3d62cfc825de7d68dc272e"
 LUAUTF8_VERSION: str = "0.1.6"
-POB2_PINNED_COMMIT: str = "97b8e1d340ec2a498ac15818885033a1c6370236"
+POB2_PINNED_COMMIT: str = "cce19dded62c037ef570ebbcb7080dc18adb83cb"
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +232,7 @@ class GameRealm(StrEnum):
     CN = "cn"
 
 
+realm_override: ContextVar[GameRealm | None] = ContextVar("realm_override", default=None)
 CN_MARKET_URL = "https://poe.game.qq.com/trade2"
 CN_CONVERTER_URL = "https://poe2db.tw/cn/account"
 CN_IMPORT_HELP = (
@@ -154,16 +242,35 @@ CN_IMPORT_HELP = (
 )
 CN_FILTER_DIR_HELP = "请用 --install-dir 指定国服客户端设置中打开的过滤器目录。"
 CN_MARKET_HELP = (
-    f"请在国服市集 {CN_MARKET_URL} 查看报价，用 poe2 trade parse 解析复制的装备，"
+    f"国服市集需登录，请在浏览器打开 {CN_MARKET_URL} 查看报价。用 poe2 trade parse 解析复制的装备，"
     "或用 poe2 pob eval-item 对比装备。"
 )
 
 
 def get_game_realm() -> GameRealm | None:
+    if override := realm_override.get():
+        return override
+    if value := os.environ.get("POE2_REALM", "").strip():
+        return GameRealm(value.lower())
     try:
         return GameRealm((get_cache_dir() / "realm").read_text(encoding="utf-8").strip())
     except FileNotFoundError:
         return None
+
+
+def trade_league(league: str) -> str:
+    if get_game_realm() != GameRealm.CN:
+        return normalize_league_name(league)
+    normalized = normalize_league_name(league, base=CURRENT_LEAGUE)
+    leagues = {
+        CURRENT_LEAGUE: CN_LEAGUE,
+        f"HC {CURRENT_LEAGUE}": f"{CN_LEAGUE}（专家）",
+        "Standard": "永久",
+        "Hardcore": "永久（专家）",
+    }
+    if normalized not in leagues:
+        raise ValueError(f"国服市集没有赛季 {league!r}，可选 {'、'.join(leagues.values())}")
+    return leagues[normalized]
 
 
 def set_game_realm(realm: GameRealm) -> None:
@@ -174,10 +281,18 @@ def set_game_realm(realm: GameRealm) -> None:
     Path(tmp.name).replace(root / "realm")
 
 
-LanguageCode = Literal["en", "zh-CN", "zh-TW"]
+NameLanguage = Literal["ru", "ko", "ja"]
+LanguageCode = Literal["en", "zh-CN", "zh-TW", NameLanguage]
+BuildLanguage = Literal[LanguageCode, "zh"]
+NAME_LANGUAGES = get_args(NameLanguage)
+SUPPORTED_LANGUAGES = get_args(LanguageCode)
+NAME_LANGUAGE_NOTICE = "Entity names are localized. Prose and mechanic cards remain in English."
 
 _LANGUAGE_ALIASES: dict[str, LanguageCode] = {
     "en": "en",
+    "ru": "ru",
+    "ko": "ko",
+    "ja": "ja",
     "en-us": "en",
     "us": "en",
     "zh": "zh-CN",
@@ -196,7 +311,7 @@ def normalize_language_code(raw: str | None) -> LanguageCode:
     key = (raw or "").strip().lower()
     if key in _LANGUAGE_ALIASES:
         return _LANGUAGE_ALIASES[key]
-    raise ValueError(f"Unsupported language {raw!r}; expected one of 'en', 'zh-CN', 'zh-TW'.")
+    raise ValueError(f"Unsupported locale {raw!r}. Choose from {', '.join(SUPPORTED_LANGUAGES)}.")
 
 
 def get_preferred_language() -> LanguageCode:
@@ -228,8 +343,16 @@ def set_preferred_language(lang: str) -> LanguageCode:
 
 
 class RealmUnavailableError(ValueError):
-    def __init__(self, feature: str, hint: str) -> None:
-        super().__init__(f"{feature} currently uses international realm data. 当前选择为国服。")
+    def __init__(
+        self, feature: str, hint: str, *, trade_url: str | None = None, league: str | None = None
+    ) -> None:
+        self.trade_url = trade_url
+        self.league = league
+        super().__init__(
+            "腾讯市集需要登录，无法自动获取国服报价。"
+            if trade_url
+            else f"{feature} currently uses international realm data. 当前选择为国服。"
+        )
         self.hint = hint
 
 
@@ -321,31 +444,3 @@ def get_market_snapshot_manifest_url() -> str:
     if override and override.strip():
         return override.strip()
     return DEFAULT_MARKET_SNAPSHOT_MANIFEST_URL
-
-
-_GAMEDATA_DB_VERSION_RE = re.compile(r"^poe2_(\d+(?:\.\d+)*)\.sqlite$")
-
-
-def _gamedata_db_sort_key(path: Path) -> tuple[int, tuple[int, ...], str]:
-    match = _GAMEDATA_DB_VERSION_RE.match(path.name)
-    if match is None:
-        return (0, (), path.name)
-    return (1, tuple(int(part) for part in match.group(1).split(".")), path.name)
-
-
-def get_target_gamedata_db_path(patch: str | None = None) -> Path:
-    """Return the exact SQLite DB path for writing `patch` (no fallback to older patch DBs)."""
-    target_patch = (patch or os.environ.get("POE2BRAIN_PATCH", "")).strip() or POE2_PATCH
-    return BUNDLED_DATA_DIR / f"poe2_{target_patch}.sqlite"
-
-
-def get_gamedata_db_path() -> Path:
-    exact = get_target_gamedata_db_path()
-    if exact.is_file():
-        return exact
-    candidates = sorted(
-        (p for p in BUNDLED_DATA_DIR.glob("poe2_*.sqlite") if p.is_file()),
-        key=_gamedata_db_sort_key,
-        reverse=True,
-    )
-    return candidates[0] if candidates else exact

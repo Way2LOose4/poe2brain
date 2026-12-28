@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""End-to-end tests for community-sourced Reddit, Bilibili, and YouTube PoE2 0.5.5 user journeys."""
+"""End-to-end tests for community-sourced Reddit, Bilibili, and YouTube PoE2 user journeys."""
 
 from __future__ import annotations
 
@@ -12,23 +12,18 @@ from unittest.mock import patch
 import pytest
 
 from poe2brain.crafting.profit import CraftProfitScanner
+from poe2brain.knowledge.regex import build_poe2_regex
 from poe2brain.knowledge.service import KnowledgeService
-from poe2brain.knowledge.waystone_regex import build_waystone_regex_plan
-from poe2brain.mcp_server import (
-    poe2_craft_odds,
-    poe2_waystone_regex,
-    split_multi_item_clipboard_dump,
-)
+from poe2brain.mcp.crafting_tools import poe2_craft_odds
+from poe2brain.mcp.knowledge_tools import poe2_regex
 from poe2brain.models.items import ItemRarity
 from poe2brain.models.trade import CurrencyQuote
 from poe2brain.pob.service import BuildService
 from poe2brain.trade.advisor import TradeAdvisor
 from poe2brain.trade.economy import EconomyService
-from poe2brain.trade.item_parser import parse_clipboard_item
+from poe2brain.trade.item_parser import parse_clipboard_item, split_multi_item_clipboard_dump
 
-CORPUS_PATH = (
-    Path(__file__).resolve().parent / "fixtures/sample_builds_0.5.5.json.gz"
-)
+CORPUS_PATH = Path(__file__).resolve().parent / "fixtures/sample_builds.json.gz"
 
 
 def test_generated_unique_jewels_and_strict_title_lookup() -> None:
@@ -132,36 +127,37 @@ Maps contain an Expedition Encounter
         assert float(res["hit_probability"]) > 0.0
 
 
-def test_journey11_vendor_sekhema_relic_and_tablet_regex_under_50_chars() -> None:
-    plan = build_waystone_regex_plan(
-        archetypes=["ci", "archmage_mom"],
-        tablet_preset="expedition_verisium",
-        vendor_preset="campaign_caster",
-        relic_preset="sekhema_quant_farm",
-    )
-    for rx in (
-        plan.brick_regex,
-        plan.safe_runnable_regex,
-        plan.tablet_regex,
-        plan.vendor_regex,
-        plan.relic_regex,
+def test_journey11_vendor_sekhema_relic_tablet_and_item_regex() -> None:
+    for preset_name in (
+        "expedition_verisium",
+        "campaign_caster",
+        "sekhema_quant_farm",
+        "boots_ms_30",
     ):
-        assert rx is not None
-        assert rx.within_client_limit is True
-        assert rx.char_length <= 50
+        res = build_poe2_regex(preset=preset_name)
+        assert res.within_client_limit is True
+        assert res.char_length <= res.max_chars
+        assert res.false_negatives == 0
+        # Non-hazard presets must not bloat output with waystone hazards
+        assert res.hazards is None
 
-    mcp_out = poe2_waystone_regex(
-        archetypes="ci",
-        vendor_preset="salvage_sockets",
-        relic_preset="sekhema_starter",
-        stash_want_keywords="movement speed,spirit,rarity of items",
+    compact_haz = build_poe2_regex(
+        domain="waystone", archetypes=["ci", "archmage_mom"], max_chars=50
     )
-    assert mcp_out["vendor_regex"]["within_client_limit"] is True
-    assert mcp_out["relic_regex"]["within_client_limit"] is True
-    assert mcp_out["custom_stash_regex"] is not None
-    assert mcp_out["custom_stash_regex"]["within_client_limit"] is True
-    assert mcp_out["custom_stash_regex"]["char_length"] <= 50
-    assert mcp_out["custom_stash_regex"]["false_negatives"] == 0
+    assert compact_haz.within_client_limit is True
+    assert compact_haz.char_length <= 50
+    assert compact_haz.hazards is not None
+
+    mcp_out = poe2_regex(
+        domain="item",
+        item_class="Boots",
+        must_match=["movement speed >= 30"],
+        any_match=["spirit", "rarity of items", "maximum life >= 80"],
+    )
+    assert mcp_out["within_client_limit"] is True
+    assert mcp_out["char_length"] <= 250
+    assert mcp_out["false_negatives"] == 0
+    assert "hazards" not in mcp_out
 
 
 def test_journey14_boss_ev_and_zh_economy_and_tablet_jewel_profit_recipes(
@@ -212,7 +208,7 @@ def test_journey14_boss_ev_and_zh_economy_and_tablet_jewel_profit_recipes(
             id=norm.replace(" ", "-"),
             name=query_or_id,
             category="currency",
-            league="Forbidden Rites",
+            league="Conquerors of Wraeclast",
             exalted=val,
             chaos=val / 35.0,
             divine=val / 430.0,
@@ -229,7 +225,7 @@ def test_journey14_boss_ev_and_zh_economy_and_tablet_jewel_profit_recipes(
     assert olroth["jackpot_to_ticket_ratio"] > 100.0
 
     scanner = CraftProfitScanner()
-    report = scanner.scan(live_trade=False)
+    report = scanner.scan(live_economy=False, live_trade=False)
     ids = {r.recipe_id for r in report.evaluations}
     assert "expedition_tablet_verisium_roll" in ids
     assert "sapphire_es_caster_jewel" in ids
@@ -349,7 +345,7 @@ def test_bilibili_untested_journeys_fuzzy_zh_10slot_budget_totem_swap_hc_and_non
 
     from poe2brain.config import normalize_league_name
     from poe2brain.knowledge import KnowledgeService, MetaService
-    from poe2brain.mcp_server import execute_plan_upgrades
+    from poe2brain.mcp.trade_tools import execute_plan_upgrades
     from poe2brain.pob.budget import BudgetOffer
     from poe2brain.pob.local_sync import candidate_local_pob2_build_dirs
 
@@ -379,17 +375,16 @@ def test_bilibili_untested_journeys_fuzzy_zh_10slot_budget_totem_swap_hc_and_non
     cjk_tri_hits = ks.search("霜星连击", limit=5)
     assert any(h.title == "Ice Strike" for h in cjk_tri_hits)
 
-    assert normalize_league_name("专家服") == "HC Forbidden Rites"
-    assert normalize_league_name("hc") == "HC Forbidden Rites"
-    assert normalize_league_name("独狼") == "SSF Forbidden Rites"
-    assert normalize_league_name("专家独狼") == "HC SSF Forbidden Rites"
+    assert normalize_league_name("专家服") == "HC Conquerors of Wraeclast"
+    assert normalize_league_name("hc") == "HC Conquerors of Wraeclast"
+    assert normalize_league_name("独狼") == "SSF Conquerors of Wraeclast"
+    assert normalize_league_name("专家独狼") == "HC SSF Conquerors of Wraeclast"
 
     monkeypatch.setenv("LOCALAPPDATA", "D:/Users/Gamer/AppData/Local")
     win_dirs = [p.as_posix() for p in candidate_local_pob2_build_dirs(platform_override="win32")]
     assert "D:/Path of Building Community (PoE2)/Builds" in win_dirs
     assert (
-        "D:/Users/Gamer/AppData/Local/Programs/Path of Building Community (PoE2)/Builds"
-        in win_dirs
+        "D:/Users/Gamer/AppData/Local/Programs/Path of Building Community (PoE2)/Builds" in win_dirs
     )
 
     slot = "bili_journeys_slot"
@@ -406,11 +401,11 @@ def test_bilibili_untested_journeys_fuzzy_zh_10slot_budget_totem_swap_hc_and_non
         divine_exalted = 10.0
 
     monkeypatch.setattr(
-        "poe2brain.mcp_server.get_economy_service",
+        "poe2brain.mcp.common.get_economy_service",
         lambda: type("E", (), {"get_reference_rates": lambda self, lg=None: _FakeRates()})(),
     )
-    monkeypatch.setattr("poe2brain.mcp_server.get_build_service", lambda: shared_pob_service)
-    monkeypatch.setattr("poe2brain.mcp_server.ensure_pob_slot_loaded", lambda *a, **kw: None)
+    monkeypatch.setattr("poe2brain.mcp.common.get_build_service", lambda: shared_pob_service)
+    monkeypatch.setattr("poe2brain.mcp.common.ensure_pob_slot_loaded", lambda *a, **kw: None)
 
     ten_slots = [
         (

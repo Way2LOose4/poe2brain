@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from poe2brain.config import POE2_PATCH
+from poe2brain.knowledge.regex import POE2_STASH_REGEX_MAX_CHARS
 from poe2brain.knowledge.tablet.blueprints import (
     _DEFAULT_FALLBACK_SLOTS,
     _GOAL_BLUEPRINTS,
@@ -32,7 +33,6 @@ from poe2brain.knowledge.tablet.models import (
     TabletToolMode,
 )
 from poe2brain.knowledge.tablet.regex import _compile_mods_stash_regex, compile_tablet_regex
-from poe2brain.knowledge.waystone_regex import POE2_STASH_REGEX_MAX_CHARS
 from poe2brain.models.common import coerce_str_list
 
 
@@ -68,9 +68,10 @@ def plan_tablets(
     slots: int = POE2_MAP_DEVICE_MAX_TABLET_SLOTS,
     budget: TabletBudget = "mid",
     avoid_mechanics: Sequence[str] | None = None,
+    max_chars: int = POE2_STASH_REGEX_MAX_CHARS,
     db_path: Path | None = None,
 ) -> TabletPlanReport:
-    """Plan an optimal 1–3 slot PoE2 0.5.5 Map Device Precursor Tablet loadout from SQLite."""
+    """Plan an optimal 1–3 slot PoE2 Map Device Precursor Tablet loadout from SQLite."""
     resolved_goal = resolve_tablet_goal(goal)
     if budget not in ("starter", "mid", "juice"):
         raise ValueError(f"Unsupported budget {budget!r}; expected 'starter', 'mid', or 'juice'.")
@@ -81,7 +82,7 @@ def plan_tablets(
         effective_slots = POE2_MAP_DEVICE_MAX_TABLET_SLOTS
         warnings.append(
             f"Requested {slots} tablet slots, clamped to {POE2_MAP_DEVICE_MAX_TABLET_SLOTS} — "
-            "the PoE2 0.5.5 personal Map Device holds up to 3 Precursor Tablets alongside your "
+            "the PoE2 personal Map Device holds up to 3 Precursor Tablets alongside your "
             "Waystone (obsolete Lost Tower slotting was removed)."
         )
     elif slots < 1:
@@ -181,7 +182,7 @@ def plan_tablets(
             [*target_prefixes, *target_suffixes],
             [*rec.prefixes, *rec.suffixes],
             negate=False,
-            max_chars=POE2_STASH_REGEX_MAX_CHARS,
+            max_chars=max_chars,
             usage_note=(
                 f"Slot {idx} ({rec.base_name}): paste into Stash Search while rolling target "
                 "prefixes & suffixes."
@@ -220,10 +221,10 @@ def plan_tablets(
         all_target_mods_ordered,
         planned_scope_mods,
         negate=False,
-        max_chars=POE2_STASH_REGEX_MAX_CHARS,
+        max_chars=max_chars,
         usage_note=(
             f"Combined {resolved_goal} ({budget}) Stash Search regex across your "
-            f"{effective_slots}-slot Map Device Tablet loadout (strictly <=50 chars)."
+            f"{effective_slots}-slot Map Device Tablet loadout (up to {max_chars} chars)."
         ),
     )
     if combined_rx.false_negatives > 0 or not combined_rx.within_client_limit:
@@ -239,10 +240,10 @@ def plan_tablets(
             core_mods,
             planned_scope_mods,
             negate=False,
-            max_chars=POE2_STASH_REGEX_MAX_CHARS,
+            max_chars=max_chars,
             usage_note=(
-                f"Core {resolved_goal} ({budget}) Stash Search regex fitting <=50 chars; "
-                "use each slot's `slot_regex` for full per-tablet rolling."
+                f"Core {resolved_goal} ({budget}) Stash regex (up to {max_chars} chars). "
+                "Use each slot's `slot_regex` for full per-tablet rolling."
             ),
             neutral_mod_ids=all_planned_ids,
         )
@@ -257,10 +258,10 @@ def plan_tablets(
                     trial,
                     planned_scope_mods,
                     negate=False,
-                    max_chars=POE2_STASH_REGEX_MAX_CHARS,
+                    max_chars=max_chars,
                     usage_note=(
-                        f"Core {resolved_goal} ({budget}) Stash Search regex fitting <=50 chars; "
-                        "use each slot's `slot_regex` for full per-tablet rolling."
+                        f"Core {resolved_goal} ({budget}) Stash regex (up to {max_chars} chars). "
+                        "Use each slot's `slot_regex` for full per-tablet rolling."
                     ),
                     neutral_mod_ids=all_planned_ids,
                 )
@@ -270,7 +271,7 @@ def plan_tablets(
 
     map_device_notes = [
         f"Socket all {effective_slots} Precursor Tablet(s) directly into the personal Map Device "
-        "alongside your Waystone (PoE2 0.5.5 holds up to 3 Tablets; Lost Tower slotting is gone).",
+        "alongside your Waystone (PoE2 holds up to 3 Tablets; Lost Tower slotting is gone).",
         "Waystone Revive Rule: 4-mod Rare Waystones grant 2 revives (safe default), while 6-mod "
         "Waystones have 0 revives — a single death bricks the map and forfeits Tablet uses.",
         (
@@ -328,6 +329,7 @@ def run_tablet_tool(
             slots=slots,
             budget=budget,
             avoid_mechanics=_coerce_str_list(avoid_mechanics) or None,
+            max_chars=max_chars,
             db_path=db_path,
         )
     if mode == "inspect":

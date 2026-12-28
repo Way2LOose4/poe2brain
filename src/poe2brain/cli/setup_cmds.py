@@ -10,27 +10,20 @@ import typer
 
 from poe2brain.cli.common import (
     JsonOpt,
-    _choose_first_realm,
     _emit_json,
     _prompt_realm,
     _run_cli,
     console,
-    set_open_browser,
 )
 from poe2brain.config import (
+    NAME_LANGUAGE_NOTICE,
+    NAME_LANGUAGES,
+    SUPPORTED_LANGUAGES,
     GameRealm,
     get_preferred_language,
     normalize_language_code,
     set_preferred_language,
 )
-from poe2brain.mcp_server import (
-    _MCP_TOOL_REGISTRY,
-    collect_engine_status,
-    poe2_init,
-    run_bootstrap_script,
-    run_sync_gamedata,
-)
-from poe2brain.setup_tools import CORE_MCP_TOOL_NAMES
 
 auth_app = typer.Typer(
     help="Official GGG OAuth 2.1 PKCE login for private/Day-1 PoE2 character imports.",
@@ -43,13 +36,36 @@ sync_app = typer.Typer(
 bootstrap_app = typer.Typer(help="Bootstrap local headless runtimes.", no_args_is_help=True)
 
 
+def run_bootstrap_script(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from poe2brain.mcp.common import run_bootstrap_script as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def plan_cmd(question: str, json_output: JsonOpt = False) -> None:
+    """Plan PoE2 tool calls for a question without executing them."""
+    import json
+
+    from poe2brain.mcp.planner import execute_plan
+
+    def _render(data: dict[str, Any]) -> None:
+        console.print(data["intent"])
+        for i, step in enumerate(data["steps"], 1):
+            args = json.dumps(step["arguments"], ensure_ascii=False)
+            console.print(f"{i}. {step['tool']} {args}", markup=False)
+            if step["missing_inputs"]:
+                console.print("   Needs " + ", ".join(step["missing_inputs"]))
+
+    _run_cli(json_output, lambda: execute_plan(question), _render, include_runtime_notices=False)
+
+
 def init_cmd(
     realm: Annotated[
         GameRealm | None, typer.Argument(help="Game realm: cn (国服) or international (国际服).")
     ] = None,
     lang: Annotated[
         str | None,
-        typer.Option("--lang", help="Optional preferred language (en, zh-CN, zh-TW)."),
+        typer.Option("--lang", help="Output language (en, zh-CN, zh-TW, ru, ko, ja)."),
     ] = None,
     json_output: JsonOpt = False,
 ) -> None:
@@ -65,6 +81,8 @@ def init_cmd(
         )
         realm = prompt_fn()
     norm_lang = normalize_language_code(lang) if lang is not None else None
+    from poe2brain.mcp.knowledge_tools import poe2_init
+
     result = poe2_init(realm, lang=norm_lang) if norm_lang is not None else poe2_init(realm)
     if json_output:
         _emit_json(result)
@@ -72,50 +90,18 @@ def init_cmd(
         typer.echo(f"Game realm / 游戏服务器: {realm.value} (lang: {result['language']})")
 
 
-def _version_flag_callback(value: bool) -> None:
-    if value:
-        from poe2brain import ATTRIBUTION, LICENSE_SUMMARY, __version__
-
-        typer.echo(f"poe2brain {__version__}")
-        typer.echo(ATTRIBUTION)
-        typer.echo(f"License: {LICENSE_SUMMARY}")
-        raise typer.Exit()
-
-
-def _root_callback(
-    ctx: typer.Context,
-    version: Annotated[
-        bool,
-        typer.Option(
-            "--version",
-            "-V",
-            callback=_version_flag_callback,
-            is_eager=True,
-            help="Show version, attribution, and license notice and exit.",
-        ),
-    ] = False,
-    open_browser: Annotated[
-        bool,
-        typer.Option(
-            "--open-browser",
-            help="Open the verification URL in the system browser if Cloudflare challenges a call.",
-        ),
-    ] = False,
-) -> None:
-    """Path of Exile 2 intelligence engine for AI agents and power users."""
-    set_open_browser(open_browser)
-    if ctx.invoked_subcommand is None:
-        _choose_first_realm()
-        typer.echo(ctx.get_help())
-
-
 def version_cmd(json_output: JsonOpt = False) -> None:
     """Show poe2brain version, target PoE2 patch, default league, and runtime readiness."""
 
     def _render(status: Any) -> None:
-        from poe2brain.setup_tools import mark_update_notified
+        from poe2brain.setup.updater import mark_update_notified
 
-        commit_tag = f" ({status.pob2_commit[:10]})" if status.pob2_commit else ""
+        meta_parts: list[str] = []
+        if status.pob2_commit:
+            meta_parts.append(status.pob2_commit[:10])
+        if status.pob2_tree_version:
+            meta_parts.append(f"tree {status.pob2_tree_version}")
+        commit_tag = f" ({', '.join(meta_parts)})" if meta_parts else ""
         if not status.pob2_runtime_ready:
             pob_label = "missing (run poe2 bootstrap pob2)"
         elif status.pob2_commit_matches_pinned is False:
@@ -139,11 +125,24 @@ def version_cmd(json_output: JsonOpt = False) -> None:
         console.print(f"  Cache dir    : {status.cache_dir}")
         upd = status.update
         if upd is not None:
+            auto_updated_to = getattr(upd, "auto_updated_to", None)
             if upd.patch_outdated:
                 live = upd.live_poe2_patch or upd.latest_poe2_patch
+                if auto_updated_to:
+                    console.print(
+                        f"  [bold yellow]! Update     : PoE2 {live} is live — "
+                        f"auto-updated to v{auto_updated_to} in background "
+                        f"({upd.mcp_reload_hint})[/bold yellow]"
+                    )
+                else:
+                    console.print(
+                        f"  [bold yellow]! Update     : PoE2 {live} is live — "
+                        f"run `{upd.upgrade_command}`[/bold yellow]"
+                    )
+            elif auto_updated_to:
                 console.print(
-                    f"  [bold yellow]! Update     : PoE2 {live} is live — "
-                    f"run `{upd.upgrade_command}`[/bold yellow]"
+                    f"  [green]Update       : auto-updated to v{auto_updated_to} "
+                    f"in background ({upd.mcp_reload_hint})[/green]"
                 )
             elif upd.update_available and upd.latest_version:
                 console.print(
@@ -158,18 +157,17 @@ def version_cmd(json_output: JsonOpt = False) -> None:
             console.print("    Trae: uv run poe2 setup-mcp --client trae --profile core")
             console.print("    Windows 中文教程: https://cn.poe2brain.clifan.com/windows.html#clients")
 
-    cli_pkg = sys.modules.get('poe2brain.cli')
-    status_fn = (
-        getattr(cli_pkg, 'collect_engine_status', collect_engine_status)
-        if cli_pkg is not None
-        else collect_engine_status
-    )
+    cli_pkg = sys.modules.get("poe2brain.cli")
+    status_fn = getattr(cli_pkg, "collect_engine_status", None) if cli_pkg is not None else None
+    if status_fn is None:
+        from poe2brain.mcp.common import collect_engine_status as status_fn
     _run_cli(
         json_output,
         status_fn,
         _render,
         suppress_update_notice=True,
         include_runtime_notices=False,
+        prompt_realm=False,
     )
 
 
@@ -335,10 +333,15 @@ def sync_gamedata_cmd(
     out: Annotated[Path | None, typer.Option("--out", help="Output SQLite database path.")] = None,
     json_output: JsonOpt = False,
 ) -> None:
-    """Compile deterministic PoE2 0.5.5 SQLite + FTS5 gamedata database."""
+    """Compile deterministic PoE2 SQLite + FTS5 gamedata database."""
+    def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.common import run_sync_gamedata
+
+        return run_sync_gamedata(out_path=out)
+
     _run_cli(
         json_output,
-        lambda: run_sync_gamedata(out_path=out),
+        _compute,
         lambda d: console.print(
             f"[green]Built gamedata DB:[/green] {d['db_path']} ({d['size_bytes']:,} bytes)"
         ),
@@ -376,14 +379,59 @@ def bootstrap_pob2_cmd(
             ),
         ),
     ] = None,
+    slim: Annotated[
+        bool,
+        typer.Option(
+            "--slim/--full-repo",
+            help=(
+                "Strip PoB2 .git history and GUI-only image/font assets after verifying "
+                "headless LuaJIT works (default: --slim; use --full-repo to keep all)."
+            ),
+        ),
+    ] = True,
     json_output: JsonOpt = False,
 ) -> None:
     """Bootstrap local headless LuaJIT + PathOfBuilding-PoE2 runtime."""
+
+    def _compute() -> dict[str, Any]:
+        if not slim:
+            res = run_bootstrap_script(
+                force=force, cn=cn, mirror=mirror, pob2_app_dir=pob2_app_dir
+            )
+            return {**res, "slim": False}
+        import json as _json
+
+        from poe2brain.mcp.common import collect_engine_status
+        from poe2brain.pob.bootstrap import bootstrap_pob2_runtime
+
+        paths = bootstrap_pob2_runtime(
+            force=force, cn=cn, mirror=mirror, pob2_app_dir=pob2_app_dir, slim=True
+        )
+        freed_bytes = 0
+        manifest_path = paths.root_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict):
+                    freed_bytes = int(manifest.get("slim_bytes_freed") or 0)
+            except (OSError, ValueError):
+                freed_bytes = 0
+        status = collect_engine_status()
+        freed_mb = freed_bytes / (1024 * 1024)
+        return {
+            "ok": True,
+            "slim": True,
+            "slim_bytes_freed": freed_bytes,
+            "output": (
+                f"PoB2 runtime ready (slim, freed {freed_mb:.1f} MB) "
+                f"at {paths.root_dir} (src={paths.src_dir})"
+            ),
+            "status": status.model_dump(mode="json"),
+        }
+
     _run_cli(
         json_output,
-        lambda: run_bootstrap_script(
-            force=force, cn=cn, mirror=mirror, pob2_app_dir=pob2_app_dir
-        ),
+        _compute,
         lambda d: console.print(d["output"]),
     )
 
@@ -396,7 +444,7 @@ def doctor_cmd(
     json_output: JsonOpt = False,
 ) -> None:
     """Diagnose local poe2brain paths, uv, PoB2 runtime, AI clients, and mirror reachability."""
-    from poe2brain.setup_tools import run_doctor
+    from poe2brain.setup.doctor import run_doctor
 
     def _render(d: dict[str, Any]) -> None:
         badge = (
@@ -410,17 +458,31 @@ def doctor_cmd(
         console.print(f"  Repo dir     : {d['repo_dir']}")
         console.print(f"  uv path      : {d['uv_path'] or '[red]missing[/red]'}")
         db_ok = "[green]ready[/green]" if d["gamedata_db_ready"] else "[red]missing[/red]"
+        tree_suffix = (
+            f" (tree {d['pob2_tree_version']})" if d.get("pob2_tree_version") else ""
+        )
         if not d["pob2_runtime_ready"]:
             pob_ok = "[red]missing[/red]"
         elif d.get("pob2_commit_matches_pinned") is False:
-            pob_ok = "[yellow]outdated[/yellow]"
+            pob_ok = f"[yellow]outdated{tree_suffix}[/yellow]"
         else:
-            pob_ok = "[green]ready[/green]"
+            pob_ok = f"[green]ready{tree_suffix}[/green]"
         console.print(f"  Gamedata DB  : {db_ok}")
         console.print(f"  PoB2 runtime : {pob_ok}")
         console.print(f"  Cache dir    : {d['cache_dir']} ({d['cache_size_mb']} MB)")
         upd = d.get("update") or {}
-        if upd.get("update_available") and upd.get("latest_version"):
+        auto_state = (
+            "[green]enabled[/green]"
+            if upd.get("auto_update_enabled")
+            else f"[dim]disabled ({upd.get('install_kind', 'unknown')})[/dim]"
+        )
+        console.print(f"  Auto-update  : {auto_state}")
+        if upd.get("auto_updated_to"):
+            console.print(
+                f"  Update       : [green]auto-updated to v{upd['auto_updated_to']} "
+                f"in background[/green] ({upd.get('mcp_reload_hint', '')})"
+            )
+        elif upd.get("update_available") and upd.get("latest_version"):
             console.print(
                 f"  Update       : [yellow]v{upd['latest_version']} available[/yellow] "
                 f"(`{upd['upgrade_command']}`)"
@@ -446,6 +508,7 @@ def doctor_cmd(
         _render,
         suppress_update_notice=True,
         include_runtime_notices=False,
+        prompt_realm=False,
     )
 
 
@@ -455,19 +518,23 @@ def setup_mcp_cmd(
         typer.Option(
             "--client",
             "-c",
-            help="Target AI client(s): cursor, trae, claude, codex, cherry, all. Repeatable.",
+            help=(
+                "Repeat for cursor, trae, claude, claude-desktop, codex, antigravity, "
+                "opencode, windsurf, cherry or all."
+            ),
         ),
     ] = None,
     profile: Annotated[
         str,
         typer.Option(
             "--profile",
+            envvar="POE2BRAIN_MCP_PROFILE",
             help=(
-                f"MCP profile: 'full' ({len(_MCP_TOOL_REGISTRY)} tools) or 'core' "
-                f"({len(CORE_MCP_TOOL_NAMES)} core tools for DeepSeek/Qwen)."
+                "MCP profile: 'full' (64 tools) or 'core' "
+                "(6 core tools including poe2_module)."
             ),
         ),
-    ] = "full",
+    ] = "core",
     copy: Annotated[
         bool,
         typer.Option(
@@ -481,8 +548,8 @@ def setup_mcp_cmd(
     ] = False,
     json_output: JsonOpt = False,
 ) -> None:
-    """Zero-JSON MCP setup wizard for Cursor, Trae, Claude Code, Codex, and Cherry Studio."""
-    from poe2brain.setup_tools import setup_mcp_clients
+    """Install MCP config for desktop clients or preview with --dry-run."""
+    from poe2brain.setup.mcp_clients import setup_mcp_clients
 
     targets = list(client) if client else ["cursor", "cherry"]
 
@@ -506,13 +573,61 @@ def setup_mcp_cmd(
                 console.print(
                     f"  [bold]{name}[/bold] -> {info['path']} (written={info['written']})"
                 )
-        if "cherry" in d["clients"] or dry_run:
-            console.print("\n[dim]JSON snippet:[/dim]")
-            console.print(d["json_snippet"])
+            if dry_run and name != "cherry":
+                preview = info[0] if isinstance(info, list) else info
+                console.print(preview["snippet"], markup=False, highlight=False)
+        if "cherry" in d["clients"]:
+            console.print(d["json_snippet"], markup=False, highlight=False)
 
     _run_cli(
         json_output,
         lambda: setup_mcp_clients(targets, profile=profile, dry_run=dry_run, copy_clipboard=copy),
+        _render,
+    )
+
+
+def setup_skill_cmd(
+    host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--host",
+            "-H",
+            help=(
+                "Target agent host(s): claude, codex, antigravity, opencode, cursor, all. "
+                "Repeatable."
+            ),
+        ),
+    ] = None,
+    global_install: Annotated[
+        bool,
+        typer.Option(
+            "--global/--project",
+            help="Install into user home skill directories (default) or current workspace.",
+        ),
+    ] = True,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview skill installations without writing files."),
+    ] = False,
+    json_output: JsonOpt = False,
+) -> None:
+    """Install poe2brain agent skill into Claude, Codex, Antigravity, OpenCode & Cursor."""
+    from poe2brain.setup.skill_installer import setup_skill_hosts
+
+    targets = list(host) if host else ["claude", "codex", "antigravity"]
+
+    def _render(d: dict[str, Any]) -> None:
+        console.print(
+            f"[bold green]Skill setup ready[/bold green] "
+            f"(scope=[cyan]{d['scope']}[/cyan], dry_run={d['dry_run']})"
+        )
+        for hname, info in d["hosts"].items():
+            bak_note = f" (backup={info['backed_up_to']})" if info.get("backed_up_to") else ""
+            console.print(f"  [bold]{hname}[/bold] -> {info['path']} [{info['status']}]{bak_note}")
+
+    _run_cli(
+        json_output,
+        lambda: setup_skill_hosts(targets, global_install=global_install, dry_run=dry_run),
         _render,
     )
 
@@ -538,7 +653,7 @@ def update_cmd(
     json_output: JsonOpt = False,
 ) -> None:
     """One-command upgrade (git pull + uv sync + bootstrap pob2) for patch updates like 1.0."""
-    from poe2brain.setup_tools import run_update
+    from poe2brain.setup.updater import run_update
 
     def _render(d: dict[str, Any]) -> None:
         if d["ok"]:
@@ -584,16 +699,17 @@ def uninstall_cmd(
     json_output: JsonOpt = False,
 ) -> None:
     """Cleanly remove poe2brain MCP entries and local cache (zero Windows registry edits)."""
-    from poe2brain.setup_tools import run_uninstall
+    from poe2brain.setup.uninstall import run_uninstall
 
     def _render(d: dict[str, Any]) -> None:
         prefix = "[DRY RUN] " if d["dry_run"] else ""
         console.print(f"[bold cyan]{prefix}poe2brain uninstall summary[/bold cyan]")
         console.print(f"  MCP configs cleaned : {d['removed_mcp_configs'] or ['none']}")
         console.print(f"  Cache removed       : {d['cache_removed']} ({d['cache_dir']})")
-        console.print(
-            f"  Final step (delete repo folder): [yellow]{d['final_step_delete_repo']}[/yellow]"
-        )
+        if d["final_step_delete_repo"]:
+            console.print("  Final step (delete repo folder)", d["final_step_delete_repo"])
+        else:
+            console.print("  Remove poe2brain with the package manager used to install it.")
 
     _run_cli(
         json_output,
@@ -609,11 +725,11 @@ def uninstall_cmd(
 def lang_cmd(
     locale: Annotated[
         str | None,
-        typer.Argument(help="Preferred output language: en, zh-CN, or zh-TW (omit to view)."),
+        typer.Argument(help="Output language (en, zh-CN, zh-TW, ru, ko, ja)."),
     ] = None,
     json_output: JsonOpt = False,
 ) -> None:
-    """View or persist the default output language (en, zh-CN, zh-TW) across CLI and MCP."""
+    """Set the CLI and MCP language. ru, ko and ja localize entity names only."""
     if locale is not None:
         current = set_preferred_language(locale)
         changed = True
@@ -623,22 +739,31 @@ def lang_cmd(
     payload = {
         "language": current,
         "changed": changed,
-        "supported": ["en", "zh-CN", "zh-TW"],
+        "supported": SUPPORTED_LANGUAGES,
     }
+    if current in NAME_LANGUAGES:
+        payload["language_notice"] = NAME_LANGUAGE_NOTICE
     if json_output:
         _emit_json(payload)
     else:
         action = "Saved language" if changed else "Current language"
-        typer.echo(f"{action}: {current} (supported: en, zh-CN, zh-TW)")
+        typer.echo(f"{action}: {current} (supported: {', '.join(SUPPORTED_LANGUAGES)})")
+        if current in NAME_LANGUAGES:
+            typer.echo(NAME_LANGUAGE_NOTICE)
 
 
-def register_setup_commands(app: typer.Typer) -> None:
-    app.command("init")(init_cmd)
-    app.command("lang")(lang_cmd)
-    app.callback()(_root_callback)
-    app.command("status")(version_cmd)
-    app.command("version")(version_cmd)
-    app.command("doctor")(doctor_cmd)
-    app.command("setup-mcp")(setup_mcp_cmd)
-    app.command("update")(update_cmd)
-    app.command("uninstall")(uninstall_cmd)
+def perf_cmd(
+    days: Annotated[
+        int,
+        typer.Option("--days", min=1, max=90, help="Lookback window in days (1-90)."),
+    ] = 7,
+    json_output: JsonOpt = False,
+) -> None:
+    """Show local zero-phone-home MCP/CLI latency, error, miss, and alert summary."""
+    from poe2brain.telemetry import collect_perf_summary, format_perf_report
+
+    summary = collect_perf_summary(days=days)
+    if json_output:
+        _emit_json(summary)
+    else:
+        typer.echo(format_perf_report(summary, fmt="markdown"))

@@ -8,7 +8,6 @@ from itertools import combinations, islice, product, zip_longest
 from math import prod
 from typing import Any
 
-from poe2brain.config import CN_MARKET_URL
 from poe2brain.pob.budget import (
     MAX_BUDGET_COMBINATIONS,
     MAX_BUDGET_SLOTS,
@@ -17,14 +16,14 @@ from poe2brain.pob.budget import (
     _assignments,
     _rejection,
 )
+from poe2brain.pob.optimizer import build_trade2_weighted_filter
 from poe2brain.pob.service import BuildService, _to_build_stats
 from poe2brain.trade.stat_matcher import validate_trade_budget
 from poe2brain.trade.trade2_client import TRADE2_MAX_FETCH_BATCH, Trade2Client
-from poe2brain.trade.upgrade_queries import search_upgrade_listings, targeted_upgrade_queries
-
-CN_PLAN_HINT = (
-    f"请在国服市集 {CN_MARKET_URL} 获取装备与崇高价格，"
-    "然后用 poe2 trade plan --offers 或 poe2_plan_upgrades 的 offers 在本地计算。"
+from poe2brain.trade.upgrade_queries import (
+    compare_unfinished_upgrades,
+    search_upgrade_listings,
+    targeted_upgrade_queries,
 )
 
 
@@ -145,12 +144,21 @@ def discover_budget_offers(
     trade: Trade2Client,
     *,
     slot: str,
-    equip_slots: Sequence[str],
+    equip_slots: Sequence[str] | None,
     budgets: Sequence[float],
     objective: BudgetObjective,
     league: str,
+    include_unfinished: bool = False,
 ) -> tuple[list[BudgetOffer], dict[str, Any]]:
-    slots = list(dict.fromkeys(equip_slots))
+    from poe2brain.pob.slots import ARMOUR_SLOTS, JEWELLERY_SLOTS, WEAPON_SLOTS
+
+    automatic = equip_slots is None
+    if automatic:
+        equipped = {item["slot"] for item in svc.inspect_build(slot)["items"]}
+        slots = [s for s in (*WEAPON_SLOTS[1], *ARMOUR_SLOTS, *JEWELLERY_SLOTS) if s in equipped]
+    else:
+        slots = list(dict.fromkeys(equip_slots))
+
     if not 1 <= len(slots) <= MAX_BUDGET_SLOTS:
         raise ValueError(f"Choose 1 to {MAX_BUDGET_SLOTS} equipment slots for live discovery.")
     if not budgets:
@@ -162,34 +170,51 @@ def discover_budget_offers(
     groups: list[list[BudgetOffer]] = []
     searches = []
     for equip_slot in slots:
-        weights = svc.compute_slot_trade_weights(
-            equip_slot,
-            build_slot=slot,
-            metric="FullDPS" if objective == "dps" else "TotalEHP",
-            league=league,
-            max_price_exalted=max_price,
-            securable_only=True,
-        )
+        # Automated unauthenticated Trade2 broad searches must use GGG-accepted count queries
+        # (matching `find_live_slot_upgrades`), while `pob weights` exposes `"type": "weight"`.
+        prev_unauth_flag = getattr(svc, "_in_live_slot_upgrades", False)
+        if hasattr(svc, "_in_live_slot_upgrades"):
+            svc._in_live_slot_upgrades = True
+        try:
+            weights = svc.compute_slot_trade_weights(
+                equip_slot,
+                build_slot=slot,
+                metric="FullDPS" if objective == "dps" else "TotalEHP",
+                league=league,
+                max_price_exalted=max_price,
+                securable_only=True,
+            )
+        finally:
+            if hasattr(svc, "_in_live_slot_upgrades"):
+                svc._in_live_slot_upgrades = prev_unauth_flag
         query = weights.trade2_weighted_filter
         if not query:
             raise ValueError(f"PoB2 could not generate a trade query for {equip_slot!r}.")
         requirements = query["query"]["filters"].setdefault("req_filters", {"filters": {}})
         requirements["filters"]["lvl"] = {"max": level}
-        floors = svc.slot_resistance_floors(equip_slot, build_slot=slot) if len(slots) == 1 else {}
+        # A build-wide scan gets one sample per slot. Reserve multiple price
+        # sorts and targeted searches for an explicit shortlist.
+        queries = [("broad", query)]
+        if not automatic or include_unfinished:
+            floors = (
+                svc.slot_resistance_floors(equip_slot, build_slot=slot) if len(slots) == 1 else {}
+            )
+            queries.extend(targeted_upgrade_queries(weights, resistance_floors=floors))
         pages, url_by_id, listings, fetched = search_upgrade_listings(
             trade,
-            [("broad", query), *targeted_upgrade_queries(weights, resistance_floors=floors)],
+            queries,
             league=league,
             securable_only=True,
-            both_price_ends=True,
+            both_price_ends=not automatic,
         )
-        cheapest = pages[0][2]
+        broad = pages[0][2]
         eligible = sorted(
             (
                 row
                 for row in listings
                 if row.is_instant_buyout
-                and row.price_exalted <= max_price
+                and 0 < row.price_exalted <= max_price
+                and not row.corrupted
                 and (row.required_level is None or row.required_level <= level)
                 and row.listing_id in url_by_id
                 and row.pob_item_text
@@ -216,12 +241,16 @@ def discover_budget_offers(
         searches.append(
             {
                 "slot": equip_slot,
-                "market_matches": cheapest.total,
-                "market_matches_inexact": cheapest.inexact,
+                "weighted_url": build_trade2_weighted_filter(weights, league=league).get(
+                    "trade_url"
+                ),
+                "market_matches": broad.total,
+                "market_matches_inexact": broad.inexact,
                 "queries": [
                     {
                         "strategy": strategy,
-                        "price_sort": direction,
+                        "price_sort": direction.get("price"),
+                        "sort": direction,
                         "market_matches": page.total,
                         "query_id": page.id,
                         "trade_url": page.trade_url,
@@ -233,23 +262,39 @@ def discover_budget_offers(
                 "eligible_buyouts": len(eligible),
             }
         )
+        if include_unfinished:
+            searches[-1]["unfinished"] = compare_unfinished_upgrades(
+                trade,
+                queries[-1],
+                pages[-1][2].trade_url,
+                [row for row in eligible if row.listing_id in pages[-1][2].result],
+                league=league,
+                securable_only=True,
+                max_price=max_price,
+                level=level,
+            )
     pruned = _over_combination_limit(groups, Fraction(str(max_price)))
     if pruned:
         groups = _shortlist(svc, slot, groups, budgets, objective)
     for search, group in zip(searches, groups, strict=True):
         search["offers_sampled"] = len(group)
     offers = [offer for group in groups for offer in group]
+    max_sample = (1 if automatic and not include_unfinished else 3) * TRADE2_MAX_FETCH_BATCH
     return offers, {
         "kind": "international_trade2",
         "league": league,
         "max_price_exalted": max_price,
         "character_level": level,
-        "max_listings_fetched_per_slot": 3 * TRADE2_MAX_FETCH_BATCH,
-        "max_offers_per_slot": 3 * TRADE2_MAX_FETCH_BATCH,
+        "max_listings_fetched_per_slot": max_sample,
+        "max_offers_per_slot": max_sample,
         "shortlisted_for_combination_limit": pruned,
-        "sampling": "Both price extremes of the broad search and the cheapest buyouts matching "
-        "PoB2's targeted affixes. Oversized pools are shortlisted by native single-item "
-        "comparisons before complete gear combinations are measured.",
+        "sampling": (
+            "One public Trade2 sample per equipped slot. Select slots for deeper searches."
+            if automatic
+            else "Top rolls, a price sample on truncated markets and buyouts matching "
+            "PoB2's targeted affixes. Oversized pools are shortlisted by native single-item "
+            "comparisons before complete gear combinations are measured."
+        ),
         "searches": searches,
         "offers": [offer.model_dump(mode="json") for offer in offers],
     }

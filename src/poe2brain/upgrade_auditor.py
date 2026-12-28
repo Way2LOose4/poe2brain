@@ -11,7 +11,6 @@ graceful deterministic offline PoB2 fallback.
 from __future__ import annotations
 
 import copy
-import json
 import re
 import uuid
 import xml.etree.ElementTree as ET
@@ -20,7 +19,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote as url_quote
 
 import httpx
 from pydantic import Field
@@ -28,7 +26,6 @@ from pydantic import Field
 from poe2brain.config import (
     CN_MARKET_URL,
     DEFAULT_LEAGUE,
-    GGG_TRADE2_WEB_BASE_URL,
     POE2_PATCH,
     GameRealm,
     get_game_realm,
@@ -45,6 +42,7 @@ from poe2brain.pob.cn import normalize_export_item_modifiers
 from poe2brain.pob.service import BuildService, _to_build_stats
 from poe2brain.pob.upgrades import (
     LiveUpgradeCandidate,
+    _balanced_gain,
     _classify_topoff_slot_profile,
     _synthesize_topoff_pob_item_text,
     _to_item_upgrade_diff,
@@ -107,7 +105,7 @@ class ExampleBuildPreset:
     pob_code: str
 
 
-# Clean-room PoE2 0.5.5 example builds generated via headless PoB2 for 1-click clinic testing.
+# Clean-room PoE2 example builds generated via headless PoB2 for 1-click clinic testing.
 EXAMPLE_BUILDS: tuple[ExampleBuildPreset, ...] = (
     ExampleBuildPreset(
         example_id="amazon_ice_shot",
@@ -893,7 +891,7 @@ def _priority_gain_score(
         return max(0.0, 1.0 * ehp_pct + 0.15 * max(-5.0, dps_pct) + 0.45 * res_bonus)
     if dps_pct <= 0.1 and ehp_pct <= 0.1 and res_bonus <= 0:
         return 0.0
-    return max(0.0, 0.65 * dps_pct + 0.50 * ehp_pct + 0.30 * res_bonus)
+    return max(0.0, _balanced_gain(dps_pct, ehp_pct, res_bonus))
 
 
 def _is_safe_upgrade(
@@ -980,7 +978,7 @@ def _synthesize_weighted_rare_candidate(
     floors: Mapping[str, int],
     slot_budget_divine: float,
 ) -> tuple[str, list[str]]:
-    """Synthesize a realistic PoE2 0.5.5 Rare item calibrated to `slot_budget_divine`."""
+    """Synthesize a realistic PoE2 Rare item calibrated to `slot_budget_divine`."""
     if slot_budget_divine <= 1.5:
         roll_frac = 0.52
         max_weighted_affixes = 2
@@ -1091,6 +1089,9 @@ def _decorate_trade2_query_with_budget(
             "sort": {"price": "asc"},
         }
     )
+    from poe2brain.trade.ranking import budget_sort
+
+    payload.pop("trade_url", None)
     q = payload.setdefault("query", {})
     filters = q.setdefault("filters", {})
     req_f = filters.setdefault("req_filters", {"filters": {}})
@@ -1098,26 +1099,28 @@ def _decorate_trade2_query_with_budget(
     trade_f = filters.setdefault("trade_filters", {"filters": {}})
     if divine_exalted is not None and divine_exalted > 0:
         trade_f.setdefault("filters", {})["price"] = {
-            "max": max(1, int(round(slot_budget_divine * divine_exalted)))
+            "max": slot_budget_divine * divine_exalted
         }
     else:
         trade_f.setdefault("filters", {})["price"] = {
             "option": "divine",
-            "max": round(slot_budget_divine, 1),
+            "max": slot_budget_divine,
         }
+    payload["sort"] = budget_sort(q)
     return payload
 
 
 def _build_prefilled_trade_url(league: str, trade2_query: Mapping[str, Any]) -> str:
-    if get_game_realm() == GameRealm.CN:
-        return CN_MARKET_URL
-    enc_league = url_quote(league, safe="")
-    compact_q = json.dumps(trade2_query, separators=(",", ":"), ensure_ascii=True)
-    if len(compact_q) <= 1800:
-        return (
-            f"{GGG_TRADE2_WEB_BASE_URL.rstrip('/')}/{enc_league}?q={url_quote(compact_q, safe='')}"
-        )
-    return f"{GGG_TRADE2_WEB_BASE_URL.rstrip('/')}/{enc_league}"
+    from poe2brain.trade.link_builder import build_prefilled_trade_url
+
+    # CN links keep the PoB2-weighted filters; fall back to the market home only for filters
+    # the Tencent market does not support.
+    try:
+        return build_prefilled_trade_url(league, trade2_query)
+    except ValueError:
+        if get_game_realm() == GameRealm.CN:
+            return CN_MARKET_URL
+        raise
 
 
 def _format_trade_filter_hints(
@@ -1131,7 +1134,7 @@ def _format_trade_filter_hints(
     base_zh = _zh_name("base_item", base_name) or _slot_zh(slot)
     if upgrade_kind == "craft_topoff":
         en = (
-            f"Bench-free 0.5.5 Top-Off on equipped {base_name}: "
+            f"Bench-free Top-Off on equipped {base_name}: "
             f"20% Quality + Artificer's Orb + Greater Runes (~{cost_divine:g}D)"
         )
         zh = (
@@ -1163,8 +1166,8 @@ def _allocate_slot_budgets(total_budget_divine: float, count: int) -> list[float
         b1 = round(total_budget_divine * 0.55, 2)
         b2 = round(min(total_budget_divine - b1, total_budget_divine * 0.38), 2)
         return [max(0.1, b1), max(0.1, b2)]
-    shares = (0.45, 0.30, 0.20, 0.15)
-    raw = [max(0.1, round(total_budget_divine * s, 2)) for s in shares[:count]]
+    shares = (0.45, 0.30, 0.20) + (0.15,) * (count - 3)
+    raw = [max(0.1, round(total_budget_divine * s, 2)) for s in shares]
     # Ensure top-3 sum never exceeds total_budget_divine
     top3_sum = sum(raw[:3])
     if top3_sum > total_budget_divine:
@@ -1532,8 +1535,7 @@ def audit_build_upgrades(
         slot_budgets = _allocate_slot_budgets(resolved_budget, len(finalist_slots))
         candidate_pool: list[UpgradeRecommendation] = []
 
-        for idx, eq_slot in enumerate(finalist_slots):
-            slot_cap_div = slot_budgets[idx]
+        for eq_slot, slot_cap_div in zip(finalist_slots, slot_budgets, strict=True):
             cur_it = items_by_slot.get(eq_slot)
             cur_base = _default_probe_base(eq_slot, baseline, items_by_slot)
             cur_base_zh = _zh_name("base_item", cur_base) or cur_base
@@ -1554,7 +1556,7 @@ def audit_build_upgrades(
             live_built: UpgradeRecommendation | None = None
             if pricing_mode == "live_trade2" and divine_exalted is not None:
                 try:
-                    max_ex = max(1.0, round(slot_cap_div * divine_exalted, 1))
+                    max_ex = slot_cap_div * divine_exalted
                     live_kwargs: dict[str, Any] = {
                         "build_slot": scratch,
                         "metric": pob_metric,
@@ -2074,11 +2076,11 @@ def audit_build_upgrades(
                     svc.bridge.call(
                         "switch_slot", {"slot": prev_active, "createIfMissing": False}
                     )
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 pass
             try:
                 svc.bridge.call("delete_slot", {"slot": scratch})
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 pass
         if owns_svc:
             svc.close()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""Static PoE2 0.5.5 class/ascendancy profiles, trap guardrails, and chase-demand tables."""
+"""Static PoE2 class/ascendancy profiles, trap guardrails, and chase-demand tables."""
 
 from __future__ import annotations
 
@@ -10,91 +10,105 @@ from typing import Any
 _GRANTS_SKILL_RE = re.compile(r"^Grants(?:\s+Skill)?:\s*(.+)$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
-# PoE1-only classes/ascendancies (plus unreleased 1.0 Shadow/Duelist) that never belong in
-# Patch 0.5.5 PoE2 ladders or class queries.
+# PoE1-only classes/ascendancies that do not exist in Path of Exile 2 1.0.0.
 POE1_OR_UNRELEASED_TRAP_CLASSES: dict[str, str] = {
     "scion": "Scion does not exist in Path of Exile 2.",
     "ascendant": "Ascendant (Scion) does not exist in Path of Exile 2.",
     "marauder": (
         "Marauder is a PoE1 class; check Warrior "
-        "(Titan / Warbringer / Smith of Kitava) or Druid in PoE2 0.5.5."
+        "(Titan / Warbringer / Smith of Kitava) or Druid in PoE2."
     ),
     "juggernaut": (
         "Juggernaut is a PoE1 Marauder ascendancy; check Warrior "
-        "(Titan / Smith of Kitava / Warbringer) in PoE2 0.5.5."
+        "(Titan / Smith of Kitava / Warbringer) in PoE2."
     ),
     "berserker": (
         "Berserker is a PoE1 Marauder ascendancy; check Warrior or Shaman "
-        "(Rage scaling) in PoE2 0.5.5."
+        "(Rage scaling) in PoE2."
     ),
     "chieftain": (
         "Chieftain is a PoE1 Marauder ascendancy; check Smith of Kitava "
-        "or Warbringer in PoE2 0.5.5."
+        "or Warbringer in PoE2."
     ),
     "templar": (
-        "Templar is not in PoE2 0.5.5; check Druid (Oracle / Shaman) or Monk (Invoker) instead."
+        "Templar is not in the PoE2 1.0.0 roster; "
+        "check Druid (Oracle / Shaman) or Monk (Invoker) instead."
     ),
     "inquisitor": (
         "Inquisitor is a PoE1 Templar ascendancy; check Monk Invoker "
-        "('Sunder my Enemies...') or Oracle ('Forced Outcome') in PoE2 0.5.5."
+        "('Sunder my Enemies...') or Oracle ('Forced Outcome') in PoE2."
     ),
     "hierophant": (
         "Hierophant is a PoE1 Templar ascendancy; check Sorceress "
-        "(Stormweaver / Disciple of Varashta) or Druid (Oracle) in PoE2 0.5.5."
+        "(Stormweaver / Disciple of Varashta) or Druid (Oracle) in PoE2."
     ),
     "guardian": (
         "Guardian is a PoE1 Templar ascendancy; check Mercenary Tactician "
-        "or Sorceress Disciple of Varashta in PoE2 0.5.5."
-    ),
-    "shadow": (
-        "Shadow is not playable in PoE2 Patch 0.5.5 (scheduled for Version 1.0); "
-        "check Monk (Martial Artist / Invoker / Acolyte of Chayula) or Huntress."
-    ),
-    "assassin": (
-        "Assassin (Shadow) is not in PoE2 0.5.5; check Blood Mage "
-        "('Sunder the Flesh'), Oracle ('Forced Outcome'), or Amazon ('Critical Strike')."
+        "or Sorceress Disciple of Varashta in PoE2."
     ),
     "trickster": (
-        "Trickster (Shadow) is not in PoE2 0.5.5; check Monk Invoker / "
-        "Martial Artist or Sorceress Disciple of Varashta."
+        "Trickster (PoE1 Shadow) does not exist in PoE2; check Shadow "
+        "(The Assassin / The Infiltrator), Monk (Invoker / Martial Artist), "
+        "or Sorceress Disciple of Varashta."
     ),
-    "saboteur": "Saboteur (Shadow) is not in PoE2 0.5.5.",
-    "duelist": (
-        "Duelist is not playable in PoE2 Patch 0.5.5 (scheduled for Version 1.0); "
-        "check Mercenary (Gemling Legionnaire / Witchhunter / Tactician) or Huntress."
+    "saboteur": (
+        "Saboteur (PoE1 Shadow) does not exist in PoE2; check Shadow "
+        "(The Infiltrator / The Assassin) for Traps and Shades."
     ),
     "slayer": (
-        "Slayer (Duelist) is not in PoE2 0.5.5; check Amazon ('Mystic Harvest') "
+        "Slayer (PoE1 Duelist) does not exist in PoE2; check Duelist "
+        "(The Knight / The Master at Arms), Amazon ('Mystic Harvest'), "
         "or Witchhunter ('Pitiless Killer' / 'Judge, Jury, and Executioner')."
     ),
     "gladiator": (
-        "Gladiator (Duelist) is not in PoE2 0.5.5; check Warbringer "
+        "Gladiator (PoE1 Duelist) does not exist in PoE2; check Duelist "
+        "(The Knight / The Master at Arms) or Warbringer "
         "('Turtle Charm' / 'Renly's Training')."
     ),
     "champion": (
-        "Champion (Duelist) is not in PoE2 0.5.5; check Mercenary Tactician "
+        "Champion (PoE1 Duelist) does not exist in PoE2; check Duelist "
+        "(The Knight / The Master at Arms) or Mercenary Tactician "
         "('Polish That Gear' / 'Whoever Pays Best')."
     ),
     "necromancer": (
         "Necromancer is a PoE1 Witch ascendancy; check Witch "
-        "(Infernalist / Lich / Abyssal Lich) or Sorceress (Disciple of Varashta) in PoE2 0.5.5."
+        "(Infernalist / Lich / Abyssal Lich) or Sorceress (Disciple of Varashta) in PoE2."
     ),
     "elementalist": (
         "Elementalist is a PoE1 Witch ascendancy; check Sorceress Stormweaver "
-        "or Druid Shaman in PoE2 0.5.5."
+        "or Druid Shaman in PoE2."
     ),
     "occultist": (
         "Occultist is a PoE1 Witch ascendancy; check Witch Lich / Abyssal Lich "
-        "('Incessant Cacophony' / 'Rupture the Soul') in PoE2 0.5.5."
+        "('Incessant Cacophony' / 'Rupture the Soul') in PoE2."
     ),
     "raider": (
         "Raider is a PoE1 Ranger ascendancy; check Ranger Deadeye / Pathfinder "
-        "or Huntress Amazon in PoE2 0.5.5."
+        "or Huntress Amazon in PoE2."
     ),
     "warden": (
         "Warden is a PoE1 Ranger ascendancy; check Ranger Deadeye / Pathfinder "
-        "or Huntress Amazon / Spirit Walker in PoE2 0.5.5."
+        "or Huntress Amazon / Spirit Walker in PoE2."
     ),
+}
+
+# Official PoE2 1.0.0 ("Conquerors of Wraeclast") new base classes & ascendancies.
+# First-class catalog fallback only when loaded PoB2 PassiveTree predates TreeData/1_0.
+CATALOG_1_0_NEW_CLASSES: dict[str, dict[str, Any]] = {
+    "Duelist": {
+        "class_id": 10,
+        "base_str": 11,
+        "base_dex": 11,
+        "base_int": 7,
+        "ascendancies": ("The Knight", "The Master at Arms"),
+    },
+    "Shadow": {
+        "class_id": 11,
+        "base_str": 7,
+        "base_dex": 11,
+        "base_int": 11,
+        "ascendancies": ("The Assassin", "The Infiltrator"),
+    },
 }
 
 ASCENDANCY_SHORTHAND_ALIASES: dict[str, str] = {
@@ -119,40 +133,56 @@ ASCENDANCY_SHORTHAND_ALIASES: dict[str, str] = {
     "chrono": "Chronomancer",
     "storm": "Stormweaver",
     "witchhunter": "Witchhunter",
+    "witch hunter": "Witchhunter",
+    "knight": "The Knight",
+    "theknight": "The Knight",
+    "masteratarms": "The Master at Arms",
+    "themasteratarms": "The Master at Arms",
+    "assassin": "The Assassin",
+    "theassassin": "The Assassin",
+    "infiltrator": "The Infiltrator",
+    "theinfiltrator": "The Infiltrator",
 }
 
-# Curated mechanical identity & bossing/mapping profiles grounded in TreeData/0_5 notables.
+# Curated mechanical identity & bossing/mapping profiles for all 27 PoE2 1.0.0 Ascendancies.
 _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     "Gemling Legionnaire": {
         "summary": (
-            "Universal attribute/gem-quality/max-resist hyper-scaler (Adaptive Capability, "
-            "Thaumaturgical Infusion, Implanted Gems, Enhanced Effectiveness)."
+            "Adaptive Capability lets your highest attribute meet gem requirements. "
+            "1.0.0 rebalances 78 skill alt-quality bonuses for Advanced Thaumaturgy. "
+            "At 20% quality, it gives Permafrost Bolts 100% more reload "
+            "speed. For a late pivot to ground Ignite, budget for Flameblast's 10% more "
+            "damaging ailment magnitude per stage and Tornado's +1 limit at that quality."
         ),
         "archetypes": [
-            "Elemental Crit Spear / Quarterstaff (Rakiata's Flow + Dialla's Desire)",
-            "Twister / Spark Cast-on-Crit Projectile Stacker",
-            "Attribute & Life/Mana Stacker (Enhanced Effectiveness)",
+            "Permafrost Bolts crossbow with Advanced Thaumaturgy reload speed",
+            "Late ground Ignite pivot (地炼) with Oil Grenade + Flameblast + Tornado",
+            "Elemental Crit Spear / Quarterstaff (Dialla's Desire + Advanced Thaumaturgy)",
+            "Spark / Projectile Attribute Stacker",
+            "Life/Mana & Max-Resist Stacker (Enhanced Effectiveness)",
         ],
-        "boss_bonus": 9.8,
-        "map_bonus": 9.7,
+        "boss_bonus": 9.4,
+        "map_bonus": 9.4,
     },
     "Martial Artist": {
         "summary": (
-            "Combo & Hollow-Form Monk unlocking +5 tattooed Rune sockets (Runic Meridians) "
-            "and Fists of Stone glove transformation (Way of the Stonefist)."
+            "Combo & Hollow-Form Monk unlocking tattooed Rune sockets (Runic Meridians; 1.0.0 "
+            "bans Socket-Bound runes in Tattoos) and Way of the Stone gloves (1.0.0: +2% Base "
+            "Crit, per-2-levels scaling; Hollow Form cannot gain Power Charges while active)."
         ),
         "archetypes": [
             "Whirling Assault + Falling Thunder Combo Burst",
             "Tempest Flurry / Storm Wave Quarterstaff (Runic Meridians)",
             "Hollow Form Unarmed Technique",
         ],
-        "boss_bonus": 9.5,
-        "map_bonus": 9.4,
+        "boss_bonus": 8.9,
+        "map_bonus": 9.0,
     },
     "Disciple of Varashta": {
         "summary": (
-            "Invulnerable elemental Djinn commander (Ruzhan / Navira / Kelari) with elite "
-            "ES-to-Armour, faster ES recharge, and 100% Elemental-from-Mana."
+            "Invulnerable elemental Djinn commander (Ruzhan / Navira / Kelari; 1.0.0 Ruzhan's "
+            "Gambit & CDR-scaling Kelari's Malediction) with ES-to-Armour, faster ES recharge, "
+            "and Instruments of Power (now scaling socketed augments)."
         ),
         "archetypes": [
             "Ruzhan / Navira / Kelari Elemental Djinn Caster",
@@ -164,37 +194,41 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Oracle": {
         "summary": (
-            "Foresight Druid with Inevitable Critical Hits (Forced Outcome), Unlucky enemy "
-            "damage/crits (The Lesser Harm), and radius keystone allocation."
+            "Foresight Druid with Inevitable Critical Hits (Forced Outcome — 1.0.0: 50% less "
+            "Crit Dmg Bonus per missed crit), Unlucky enemy damage/crits, radius keystone "
+            "allocation, and 50% inc Totem Cost Efficiency (Unnamed Heartwood)."
         ),
         "archetypes": [
-            "Forced Outcome Cast-on-Crit Comet / Spark",
+            "Forced Outcome High-Crit Spell / CoC Caster",
             "Entwined Realities Keystone-Jump Caster",
-            "Unnamed Heartwood Spell/Attack Totems",
+            "Unnamed Heartwood + Harmony Within Spell/Attack Totems",
         ],
-        "boss_bonus": 9.3,
-        "map_bonus": 9.1,
+        "boss_bonus": 8.9,
+        "map_bonus": 8.9,
     },
     "Spirit Walker": {
         "summary": (
-            "Azmerian spirit-channeling Huntress (Vivid Stampede, Primal Bounty, Wild Protector) "
-            "with Unique Beast capture and 60% weapon-damage companion scaling."
+            "The Natural Order lets Tame Beast capture a Unique Beast. Mighty Silverfist "
+            "has 15% base Critical Hit chance when tamed and benefits from the 1.0 fix "
+            "to added Attack Damage for high-power Beasts."
         ),
         "archetypes": [
             "Vivid Stampede / Primal Bounty Projectile Huntress",
-            "The Natural Order Unique Tamed Beast + Catha's Balance",
+            "Mighty Silverfist companion with The Natural Order",
             "Azmeri Idol Reservation & Companion Stacker",
         ],
         "boss_bonus": 8.8,
-        "map_bonus": 9.5,
+        "map_bonus": 9.4,
     },
     "Deadeye": {
         "summary": (
-            "High-velocity projectile specialist with Tailwind (Gathering Winds), +1 Projectile "
-            "(Endless Munitions), Frenzy doubling, and Mirage Deadeye."
+            "Gathering Winds grants Tailwind on skill use. Build Freeze with Ice Shot, "
+            "then land direct Snipe hits with Perfect Timing to consume Freeze multiple "
+            "times on Rare and Unique enemies."
         ),
         "archetypes": [
-            "Lightning Arrow /Lightning Rod Bow Mapper",
+            "Ice Shot + Snipe bow with repeated Freeze consumption",
+            "Lightning Arrow / Lightning Rod Bow Mapper",
             "Frenzy-Stacked Projectile Clearer",
             "Crossbow / Spear Far Shot Zoom",
         ],
@@ -203,20 +237,22 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Infernalist": {
         "summary": (
-            "Demonflame, Hellhound DR pet, Beidat Life-reservation conversions "
-            "(+Spirit/+ES/+Mana), and all-damage Ignite scaling."
+            "1.0.0 overhauled Demonflame/Hound/Covenant Witch: 3-choice Infernal Covenant "
+            "(Beidat/Ghorr/K'Tash), Loyal Hellhound (non-Companion) + Loyal Pack (+2 Hounds), "
+            "Vassal of K'Tash (Demon Magus), reworked Pyromantic Pact, 33% Beidat Life "
+            "reservations, and 15% Phys-as-Fire Altered Flesh (Bringer/Grinning/Seething removed)."
         ),
         "archetypes": [
-            "Beidat's Will High-Spirit Minion Army",
-            "Demon Form Uncapped Demonflame Caster",
-            "Pyromantic Pact / Grinning Immolation Crit Caster",
+            "Loyal Pack + Vassal of K'Tash / Covenant of K'Tash Minion Army",
+            "Covenant of Ghorr Withering Bloatflies DoT Caster",
+            "Pyromantic Pact High-Mana Fire / Demon Form Caster",
         ],
-        "boss_bonus": 8.6,
-        "map_bonus": 8.5,
+        "boss_bonus": 8.7,
+        "map_bonus": 8.6,
     },
     "Stormweaver": {
         "summary": (
-            "Arcane Surge / MoM elemental caster with double Shocks (Strike Twice), "
+            "Arcane Surge (8s in 1.0.0) / MoM elemental caster with double Shocks (Strike Twice), "
             "double Chills (Heavy Snows), and +2 Elemental Skill Limits."
         ),
         "archetypes": [
@@ -229,16 +265,16 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Titan": {
         "summary": (
-            "50% increased Small Passive effect (Hulking Form), +15% more Life, "
-            "50% more Body Armour, Crushing Blows, and Slam Aftershocks."
+            "50% increased Small Passive effect (Hulking Form), +15% more Life, 50% more Body "
+            "Armour, Crushing Blows, and 35% Surpassing Slam Aftershocks (Earthbreaker, 1.0.0)."
         ),
         "archetypes": [
-            "Hammer of the Gods / Stampede Aftershock Slammer",
+            "Hammer of the Gods / Stampede Surpassing Aftershock Slammer",
             "Hulking Form Small-Passive Stacker",
             "Giant's Blood Dual-2H Mace / Armour Tank",
         ],
-        "boss_bonus": 8.7,
-        "map_bonus": 8.1,
+        "boss_bonus": 8.8,
+        "map_bonus": 8.2,
     },
     "Lich": {
         "summary": (
@@ -247,7 +283,7 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
         ),
         "archetypes": [
             "Eternal Life Low-Life / Damage-Bypass Mitigation Tank",
-            "Hexblast / Essence Drain + Contagion Chaos Explosion",
+            "Decay / Essence Drain + Contagion + Soul Extraction Chaos DoT",
             "Unholy Might Minion / Spell Hybrid",
         ],
         "boss_bonus": 8.5,
@@ -256,28 +292,31 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     "Blood Mage": {
         "summary": (
             "15% base Spell Crit (Sunder the Flesh), Life-per-ES Body Armour (Crimson Power), "
-            "Crit Bonus per Life (Gore Spike), and 20% Spell Life Leech."
+            "20% Spell Life Leech, and 1.0.0 reworked Blood Barbs (Exsanguinate + Corrupted "
+            "Blood), Blood Reservoir (Sanguine Tides), and Dominion of Blood (Gore Spike removed)."
         ),
         "archetypes": [
-            "15% Base Spell Crit Rathpith Globe / Gore Spike Nuke",
-            "Elemental Aggravated Bleed Caster (Blood Barbs)",
-            "Progenesis-style Grasping Wounds Life Tank",
+            "15% Base Spell Crit Sunder the Flesh Caster",
+            "Blood Barbs Exsanguinate + Corrupted Blood Physical Caster",
+            "Grasping Wounds + Blood Reservoir Life-Leech Tank",
         ],
-        "boss_bonus": 9.0,
-        "map_bonus": 8.2,
+        "boss_bonus": 8.7,
+        "map_bonus": 8.3,
     },
     "Smith of Kitava": {
         "summary": (
-            "Customizes Normal Body Armour with bespoke notables (+Max All Res via Forged in "
-            "Flame, Crit Immunity, Unaffected by Damaging Ailments, +Spirit%)."
+            "Customizes Normal Body Armour (+Max All Res via Forged in Flame, 100% reduced "
+            "Critical Damage Bonus, Unaffected by Damaging Ailments) with 1.0.0 buffed Heat of "
+            "the Forge (20–400% inc dmg Fire Spell on Hit, 30% Energy qual) and Manifest Weapon "
+            "(+50% more dmg)."
         ),
         "archetypes": [
             "90% Max All-Res Forged in Flame Hardcore Tank",
-            "Manifest Weapon / Temper Weapon Melee",
-            "Fire Spell on Hit Melee Trigger",
+            "Manifest Weapon (+50% more) / Temper Weapon Melee",
+            "Heat of the Forge Fire Spell on Hit Melee Trigger",
         ],
-        "boss_bonus": 8.3,
-        "map_bonus": 7.9,
+        "boss_bonus": 8.6,
+        "map_bonus": 8.2,
     },
     "Chronomancer": {
         "summary": (
@@ -294,21 +333,22 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Invoker": {
         "summary": (
-            "Elemental Crit Monk ignoring enemy elemental resistances on crit, Spirit from "
-            "Body Armour ES/Evasion, and 35% more Meta-Gem Energy."
+            "Elemental Crit Monk ignoring enemy elemental resistances on crit, 15% Extra "
+            "Cold/Lightning (1.0.0), 50% more Ele Unbound Avatar, reduced 25% less Evasion tax, "
+            "and Attack-tagged Elemental Expression."
         ),
         "archetypes": [
             "Ice Strike / Tempest Flurry Crit Monk",
-            "Cast-on-Crit / Cast-on-Freeze Meta-Gem Trigger",
+            "Elemental Expression Attack-Scaling Trigger Monk",
             "Unbound Avatar Pinnacle Burst",
         ],
-        "boss_bonus": 8.5,
-        "map_bonus": 8.6,
+        "boss_bonus": 8.8,
+        "map_bonus": 8.8,
     },
     "Amazon": {
         "summary": (
             "Converts excess Accuracy into base Crit Chance, adds 25% of weapon Accuracy as "
-            "flat Phys, leeches Life from Elemental damage, and deals 50% more vs Open Weakness."
+            "flat Phys, leeches Life from Elemental damage, and deals 25% more vs Open Weakness."
         ),
         "archetypes": [
             "Accuracy-Stacking Crit Spear / Bow",
@@ -321,12 +361,13 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     "Ritualist": {
         "summary": (
             "+1 Ring Slot (Unfurled Finger) and 25% increased Ring/Amulet bonuses "
-            "(Mystic Attunement), +1 Charm Slot, and Ritual Sacrifice."
+            "(Mystic Attunement), +1 Charm Slot, Ritual Sacrifice, and 1.0.0 Corrupted-Blood "
+            "Blood Boil rework."
         ),
         "archetypes": [
             "3-Ring + Mystic Attunement Jewellery Attribute/Rarity Stacker",
-            "4-Charm Mind Phylacteries Utility Build",
-            "Blood Boil Clearer",
+            "Multi-Charm Mind Phylacteries Utility Build",
+            "Corrupted Blood Boil Clearer",
         ],
         "boss_bonus": 8.2,
         "map_bonus": 8.6,
@@ -346,23 +387,28 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Tactician": {
         "summary": (
-            "50% less Spirit reservation on persistent buffs, +1 Attack-synced Totem with "
-            "30% more speed, Projectile Pin, and unlimited Banners."
+            "Suppressing Fire grants 40% more Immobilisation buildup for Permafrost Bolts. "
+            "Switch to Fragmentation Rounds to shatter Frozen targets while the other ammo "
+            "reloads. Unleash Hell! grants Supporting Fire."
         ),
         "archetypes": [
-            "50% Buff Reservation Aura/Herald Stacker",
-            "Siege Ballista / Artillery Totem Mercenary",
-            "Pin-Lock Projectile Control",
+            "Permafrost Bolts + Fragmentation Rounds freeze-shatter crossbow",
+            "Supporting Fire artillery minions with Unleash Hell!",
+            "Siege Ballista / Artillery Ballista with Cannons, Ready!",
+            "Double-Glory Multi-Banner & Pin-Lock Control",
         ],
-        "boss_bonus": 8.1,
+        "boss_bonus": 8.2,
         "map_bonus": 8.2,
     },
     "Witchhunter": {
         "summary": (
-            "100 Weapon-Set Passive Points, Culling + Decimating Strike, Concentration up to "
-            "40% more damage, Sorcery Ward, and 100% Life corpse explosions."
+            "Use Permafrost Bolts to build Freeze while Witchbane breaks Concentration on hit. "
+            "Obsessive Rituals grants Sorcery Ward and halves Armour and Evasion Rating. "
+            "The barrier absorbs Elemental Hit damage up to 30% of Armour and Evasion "
+            "Rating, capped at 5,000."
         ),
         "archetypes": [
+            "Permafrost Bolts crossbow with Sorcery Ward",
             "Dual-Tree 100-Point Weapon-Swap Specialist",
             "Zealous Inquisition Mapping Blaster",
             "Concentration-Break Boss Hunter",
@@ -372,55 +418,124 @@ _ASCENDANCY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "Pathfinder": {
         "summary": (
-            "Doubles max Poison stacks, immune to Slows, 50% Evasion to Elemental DR, "
-            "non-queuing Enduring Life Flasks, and Concoctions."
+            "Doubles max Poison stacks (4s base Poison in 1.0.0), immune to Slows, 60% Evasion "
+            "to Elemental DR (Sustainable Practices, 1.0.0), 40% less MS penalty (Running "
+            "Assault), Enduring Life Flasks, and heavily buffed Concoctions."
         ),
         "archetypes": [
-            "Double-Stack Poison Bow / Concoction",
-            "Sustainable Practices Evasion + Elemental DR Tank",
-            "Traveller's Wisdom Attribute-Node Flex",
+            "Double-Stack Poison Bow / Necrotic Gas Cloud Pathfinder",
+            "Buffed Shattering / Fulminating / Explosive / Bleeding Concoction",
+            "Sustainable Practices 60% Evasion + Elemental DR Tank",
         ],
-        "boss_bonus": 8.0,
-        "map_bonus": 8.3,
+        "boss_bonus": 8.6,
+        "map_bonus": 8.7,
     },
     "Warbringer": {
         "summary": (
-            "75% max Block Turtle Charm, negative Armour Break (Imploding Impacts), "
-            "zero-cooldown Warcry corpse explosions, and Jade Encase."
+            "Shield Wall creates segments that Shield Charge, Slams or Warcries can "
+            "shatter. Turtle Charm raises maximum Block chance to 75% and lets 15% of "
+            "damage from Blocked Hits through."
         ),
         "archetypes": [
-            "75% Block Turtle Charm + Svalinn Tank",
-            "Zero-Cooldown Corrupting Cry / Warcry Exploder",
-            "Negative Armour-Break Totem/Melee Bosser",
+            "Shield Wall + Shield Charge with Turtle Charm",
+            "Turtle Charm (15% Blocked Dmg) + Svalinn Block Tank",
+            "Corrupting Cry II with Warcaller's Bellow",
+            "Answered Call + Wooden Wall Totem/Melee Bosser",
         ],
-        "boss_bonus": 8.1,
-        "map_bonus": 8.0,
+        "boss_bonus": 8.4,
+        "map_bonus": 8.2,
     },
     "Acolyte of Chayula": {
         "summary": (
-            "Doubles Chaos Resistance (+10% max Chaos Res = 85%), Chaos Leech, Volatility, "
-            "Into the Breach remnants, or Spirit-for-Darkness swap."
+            "Weaving Cold lets Chaos damage from hits contribute to Freeze buildup in "
+            "a trap variant. Chayula's Gift doubles Chaos Resistance and shifts 20% of "
+            "Physical damage taken to Chaos (Volatility/Inner Turmoil removed)."
         ),
         "archetypes": [
-            "85% Chaos Res + Chaos Leech Quarterstaff/Bow",
-            "Into the Breach Purple Flame Stacker",
-            "Archon of Chayula Chaos Hybrid",
+            "Freezing Trap + Concussive Trap with Weaving Cold and added Chaos damage",
+            "85% Chaos Res + 20% Phys-as-Chaos Quarterstaff / Bow",
+            "4-Choice Unravelling Chaos Ailment Bridge",
+            "Order of the Keepers Companion & Shared Teachings",
         ],
-        "boss_bonus": 7.7,
-        "map_bonus": 7.8,
+        "boss_bonus": 8.2,
+        "map_bonus": 8.2,
     },
     "Abyssal Lich": {
         "summary": (
-            "Abyss-inflected Lich variant replacing Unholy Might/Power-Charge nodes with Umbral "
-            "Souls, Steward of Kulemak, and self-targeted Culling Offerings."
+            "Abyss-inflected Lich replacing Unholy Might/Power-Charge nodes with 1.0.0 rewritten "
+            "Umbral Well soul bonuses (Block/Pierce/ES/Ignite/ManaRegen/ExtraCold/Immob/Impale), "
+            "Steward of Kulemak, and self-targeted Culling Offerings."
         ),
         "archetypes": [
-            "Umbral Well Soul-Stacking Caster",
+            "Umbral Well Reworked Soul-Stacking Caster / Minion Hybrid",
             "Steward of Kulemak Power-Charge Apparitions",
             "Self-Offering Eternal Life Witch",
         ],
         "boss_bonus": 8.0,
         "map_bonus": 8.0,
+    },
+    "The Knight": {
+        "summary": (
+            "Pair Charged Slash with a sword and shield. Honourbound grants 4 Valour per "
+            "10 Glory consumed. Righteous Bastion grants Guard equal to 25% of damage "
+            "blocked for 4 seconds."
+        ),
+        "archetypes": [
+            "Charged Slash sword and shield with Honourbound Glory and Valour",
+            "Bannerlord + Esteemed Mentor Standard & Companion Duelist",
+            "Righteous Bastion 1H Sword + Shield Block/Guard Tank",
+        ],
+        "boss_bonus": 8.6,
+        "map_bonus": 8.6,
+    },
+    "The Master at Arms": {
+        "summary": (
+            "One with Winter lets you consume each Freeze you inflict one additional time. "
+            "That gives Fragmentation Rounds up to four shatters on a Unique enemy. "
+            "Manifold Master grants an additional Weapon Set and "
+            "1 free Weapon Mastery per Weapon Set."
+        ),
+        "archetypes": [
+            "One with Winter freeze-shatter crossbow with Permafrost Bolts + Fragmentation Rounds",
+            "Two-handed sword with Charged Slash / Cyclone / Bloodied Blade",
+            "Manifold Master 3-Weapon-Set Martial Specialist",
+            "Lessons in War Redblade / Mutewind / Brinerot Elemental Striker",
+            "Traditions of Combat (Karui / Vaal / Maraketh) Weapon Hybrid",
+        ],
+        "boss_bonus": 8.8,
+        "map_bonus": 8.8,
+    },
+    "The Assassin": {
+        "summary": (
+            "PoE2 1.0.0 Shadow (Dex/Int) Stealth, Darkness, Mark & Necrotic Poison killer: "
+            "Prospero's Blade (Soul Contracts + up to 2 Prospero's Coins), Into the Shadows "
+            "(Veil of Night / Elusive Shade), Lethal Venom (30% faster Poison + 50% re-inflict "
+            "as 16s Necrotic Poison), Marked for Death (Assassin's Mark), First Blood "
+            "(Bloodstalker), Reaper's Touch (+15% more vs Rare/Unique), Soul Collector, "
+            "and Dark Fortune."
+        ),
+        "archetypes": [
+            "Lethal Venom Necrotic Poison Dagger Assassin",
+            "Into the Shadows + First Blood Stealth/Mark Crit Shadow",
+            "Prospero's Blade Soul Contract Boss Killer",
+        ],
+        "boss_bonus": 8.9,
+        "map_bonus": 8.9,
+    },
+    "The Infiltrator": {
+        "summary": (
+            "Expert Planning gives non-instant skills with cooldowns an extra use and "
+            "grants 30% increased cooldown recovery rate. Leave No Trace turns non-persistent "
+            "Area Fire Skills into Detonators. Skills detonated by Detonators deal 20% more "
+            "damage. Target: The Lord's Labyrinth triggers Dart Traps on Hazard detonation."
+        ),
+        "archetypes": [
+            "Freezing Trap + Concussive Trap detonation with Dart Traps",
+            "Target: Cadigan's Forge Runic Ward + Perfect Crime Shade Tank",
+            "Target: Maligaro's Workshop Spectral Impale + Neurotoxin Shadow",
+        ],
+        "boss_bonus": 8.8,
+        "map_bonus": 8.7,
     },
 }
 

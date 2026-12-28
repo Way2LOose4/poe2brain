@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from poe2brain import mcp_server as mcp
 from poe2brain.knowledge.meta import MetaService
 from poe2brain.knowledge.service import KnowledgeService
 from poe2brain.knowledge.zh_aliases import build_names_zh, translate_zh_query
+from poe2brain.mcp import pob_tools
 from poe2brain.ninja.service import _NINJA_PROFILE_URL_RE, _POE2DB_POB_RE, NinjaBuildsService
 from poe2brain.pob import BuildService
 
@@ -43,11 +43,17 @@ def test_gem_inspection_exposes_description_and_gemling_alt_quality() -> None:
     fb = ks.inspect_gem("烈焰爆破")
     assert fb.name == "Flameblast"
     assert fb.description and "Channel" in fb.description
-    assert any("damaging_ailment_effect_per_stage" in s for s in fb.alt_quality_stats)
+    assert any(
+        "damaging_ailment_effect_per_stage" in s or "Damaging Ailments per Stage" in s
+        for s in fb.alt_quality_stats
+    )
 
     fw = ks.inspect_gem("冰墙")
     assert fw.name == "Frost Wall"
-    assert any("ice_crystal_maximum_life" in s for s in fw.alt_quality_stats)
+    assert any(
+        "ice_crystal_maximum_life" in s or "Ice Crystal Life" in s
+        for s in fw.alt_quality_stats
+    )
 
     verglas = ks.inspect_gem("冰凇")
     assert verglas.name == "Verglas"
@@ -74,7 +80,7 @@ def test_profile_and_localized_poe2db_urls_and_wegame_handoff(
     )
 
     monkeypatch.setenv("POE2BRAIN_CACHE_DIR", str(tmp_path))
-    resp = mcp.poe2_pob_import_character("https://www.wegame.com.cn/helper/poe2/")
+    resp = pob_tools.poe2_pob_import_character("https://www.wegame.com.cn/helper/poe2/")
     assert resp["ok"] is False
     assert "poe2db.tw/cn/account" in resp["error"]
     assert "OAuth" not in resp["error"]
@@ -170,7 +176,9 @@ def test_rage_on_hit_kept_while_on_kill_rage_stripped(
 <Skills activeSkillSet="1"><SkillSet id="1">
   <Skill enabled="true" mainActiveSkill="1" mainActiveSkillCalcs="1">
     <Gem gemId="Metadata/Items/Gems/SkillGemRollingSlam" nameSpec="Rolling Slam"
-         skillId="RollingSlamPlayer" variantId="RollingSlam" level="20" quality="0" enabled="true"/>
+         skillId="RollingSlamPlayer" variantId="RollingSlam" level="20" quality="0" enabled="true">
+      <StatSetIndex grantedEffect="RollingSlamPlayer" index="2"/>
+    </Gem>
   </Skill>
 </SkillSet></Skills>
 <Items activeItemSet="1">

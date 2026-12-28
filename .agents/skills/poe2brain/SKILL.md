@@ -1,24 +1,26 @@
 ---
 name: poe2brain
-description: >-
-  Path of Exile 2 (Patch 0.5.5 / Forbidden Rites) engine: verified SQLite gamedata,
-  poe.ninja builds, headless PoB2 audits/solvers, trade2 pricing, Alva arbitrage,
-  crafting EV, Tablets/Relics, and validated .filter studio.
+description: Ground PoE2 mechanics, PoB2 builds, trade, crafting, poe.ninja and loot filters in tool results.
+license: MIT
 ---
 
-# PoE2Brain
+# poe2brain
 
-Use `poe2brain` (`poe2 ... --json` CLI or 1:1 `poe2_*` MCP) as the sole PoE2 source of truth. Never answer mechanics, gems, bases, crafting odds, prices, or DPS from memory.
+Trade2 defaults to Instant Buyout Only (`status="securable"`) unless the user opts out.
 
-## Operating Rules
+Start with `poe2_status`. Honor `_runtime_notices` and relay upgrade and reload hints. If the realm is unset, ask 国服 or 国际服, then call `knowledge` → `poe2_init` with `realm` set to `cn` or `international`. Use `names_zh` for cn and skip international markets.
 
-- **Surface:** Shell harnesses run `uv --directory <poe2brain> run poe2 <group> <cmd> --json` (discover subcommands/flags via `poe2 <group> --help` for `wiki`, `pob`, `econ`, `trade`, `craft`, `ninja`, `filter`, `auth`, `sync`, `bootstrap`, plus root `init`, `lang`, `doctor`, `setup-mcp`, `update`, `translate`, `audit-card`, `web`). Chat-only harnesses call 1:1 `poe2_*` MCP tools.
-- **Notices & Locale:** Honor `_runtime_notices` on tool results (unset `game_realm` -> ask 国服 `cn` vs 国际服 `international`, call `poe2_init`; `patch_outdated` -> warn before quoting stats with `upgrade_command` + `mcp_reload_hint`). `poe2 init cn` defaults to `zh-CN`; for Chinese replies use `names_zh` and verify terms via `poe2_search_knowledge` (`metadata.locales`).
-- **Invariants:** Check Patch `0.5.5` rules via `poe2_explain_mechanic`; Exalted=`1.0`; `display_tier=1` is BEST; strictly out-of-game (zero `POESESSID`, memory inspection, or input automation).
+Search data, wiki or campaign with `poe2_search_knowledge`. Default to **Softcore Trade** unless HC/SSF is requested. For Day-0/pre-league starters, scan sleepers via `knowledge` → `poe2_scan_sleepers` (`poe2 wiki sleepers --json`). Audit builds with `poe2_pob_audit(source=...)` (never rank `sheet_dps_unreliable: true` by raw DPS alone), find builds with `poe2_ninja_search`, and curate Top 2–3 buys via `poe2_trade_link(curate=true, top_k=3)` (or `shopping_list=[...]`). For international buys, show Top 2–3 value picks (`item_name`, `seller_account`, all mod layers incl. `runeMods`/`enchantMods`/sockets/quality, price, rationale, account-pinned `buy_url` + `fallback_search_url`, verify before buying) via dual-pass (relay pass-2 warnings; never dump raw lists or invent picks when 0–1 match). For `cn` with `top_picks=[]`, rank copied items offline (`poe2_parse_item` / `poe2 trade import-text` / `poe2_plan_upgrades`) and note missing links. Keep missing values null. Stay out of game. No POESESSID, memory inspection or input automation.
 
-## Playbooks (Load On Demand)
+Use `poe2_module(action="list")`, then `action="describe", module="pob"`. Try `poe2_module(action="call", module="pob", tool="poe2_pob_stats", args={"slot":"main"})`. In `full`, use MCP `tools/list` and call tools directly. Read only the matching workflow.
 
-- **PoB2 Audits, Solvers, Tree & Day-0:** [pob2-workflows.md](references/pob2-workflows.md)
-- **Trade, Budget Plans, Alva Arb, Tablets & Relics:** [trade-economy.md](references/trade-economy.md)
-- **Crafting Playbook, Next-Step & Profit:** [crafting-playbook.md](references/crafting-playbook.md)
-- **poe.ninja Search & Loot Filter Studio:** [filters-and-ninja.md](references/filters-and-ninja.md)
+| Module | When to read |
+|---|---|
+| [knowledge](references/knowledge.md) | Rules, gems, items, ladder, regex, tablets and relics |
+| [pob](references/pob.md) | Imports, defenses, tree, supports, comparisons and exports |
+| [trade](references/trade.md) | Pricing, farming, arbitrage and upgrades |
+| [crafting](references/crafting.md) | Odds, costs and next steps |
+| [ninja](references/ninja.md) | Snapshots and character imports |
+| [filter](references/filter.md) | Generate, restyle, validate or repair loot filters |
+
+Run `poe2 --help`. Use `--json` with wiki, campaign, pob, econ, trade, craft, ninja, filter, auth, sync and bootstrap.

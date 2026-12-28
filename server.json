@@ -1,0 +1,42 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lifan-builds/poe2brain",
+  "title": "poe2brain",
+  "description": "Path of Exile 2 1.0 game data, headless PoB2 calculations, crafting, Trade2 and loot filters.",
+  "version": "0.10.2",
+  "websiteUrl": "https://poe2brain.clifan.com",
+  "repository": {
+    "url": "https://github.com/lifan-builds/poe2brain",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "poe2brain",
+      "version": "0.10.2",
+      "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--from",
+          "value": "poe2brain==0.10.2"
+        },
+        {
+          "type": "positional",
+          "value": "poe2brain-mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "POE2BRAIN_MCP_PROFILE",
+          "description": "Optional MCP tool profile: 'core' (default, includes poe2_module) or 'full' (all tools directly)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

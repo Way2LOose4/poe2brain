@@ -2,12 +2,12 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, TypedDict
 
 from pydantic import Field, field_validator
 
 from poe2brain.config import DEFAULT_LEAGUE
-from poe2brain.models.common import AffixSide, Poe2Model
+from poe2brain.models.common import AffixSide, Poe2Model, PricedReport
 
 
 class ModTierSpec(Poe2Model):
@@ -42,12 +42,52 @@ class CraftActionEval(Poe2Model):
     hit_probability: float
     expected_attempts_to_hit: float | None = None
     expected_cost_to_hit_exalted: float | None = None
+    tries_mean: float | None = None
+    tries_63: int | None = None
+    tries_80: int | None = None
+    tries_90: int | None = None
+    cost_63_ex: float | None = None
+    cost_80_ex: float | None = None
+    cost_90_ex: float | None = None
+    sim_trials: int | None = None
+    sim_mean_tries: float | None = None
+    sim_p50_tries: int | None = None
+    sim_p80_tries: int | None = None
+    sim_p90_tries: int | None = None
+    sim_mean_cost_ex: float | None = None
+    sim_p80_cost_ex: float | None = None
     eligible_pool_weight: int = 0
     target_weight: int = 0
     notes: str | None = None
 
 
+class TransferBranch(TypedDict):
+    orb_lands_on: Literal["target", "pending_mark"]
+    probability: float
+    then: str
+    cleanup_cost_exalted: float
+    final_locks: int
+
+
+class TransferPreview(TypedDict):
+    exploit_mode: bool
+    warning: str
+    keep_mod_index: int
+    mark_mod_indices: list[int]
+    marks: list[str] | None
+    then: str
+    direct_probability: float
+    transfer_probability: float
+    target_lock_probability_if_unpatched: float
+    setup_cost_exalted: float | None
+    on_direct: str
+    on_mark: str
+    can_prune_safely: bool
+
+
 class CraftPolicyStep(Poe2Model):
+    transfer_branches: list[TransferBranch] | None = None
+    exploit_mode: bool = False
     step_index: int
     when_state: str
     recommended_action: str
@@ -67,6 +107,7 @@ class TradeVsCraftComparison(Poe2Model):
 
 
 class CraftPlanResult(Poe2Model):
+    fracture_transfer: TransferPreview | None = None
     base_type: str
     item_level: int
     league: str = DEFAULT_LEAGUE
@@ -81,4 +122,76 @@ class CraftPlanResult(Poe2Model):
     policy_steps: list[CraftPolicyStep] = Field(default_factory=list)
     candidate_actions: list[CraftActionEval] = Field(default_factory=list)
     trade_vs_craft: TradeVsCraftComparison | None = None
+    blocked_groups: list[str] = Field(default_factory=list)
+    blocked_weight: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class FlexTargetGroupResult(Poe2Model):
+    required_count: int
+    total_alternatives: int
+    expression: str
+    alternatives: list[str] = Field(default_factory=list)
+
+
+class JackpotValuationResult(Poe2Model):
+    label: str
+    family_id: str
+    affix_side: AffixSide
+    resale_ex: float
+    pricing_source: Literal["explicit", "auto_estimated"] = "explicit"
+    hit_probability_per_base: float = 0.0
+    expected_credit_ex: float = 0.0
+
+
+class CraftProfilePlan(Poe2Model):
+    profile: Literal["optimal_ev", "safe_steady", "low_click"]
+    summary: str
+    expected_cost_ex: float
+    gross_expected_cost_ex: float
+    expected_jackpot_credit_ex: float = 0.0
+    expected_cost_divine: float | None = None
+    p50_ex: float
+    p80_ex: float
+    p95_ex: float
+    expected_clicks: float
+    expected_restarts: float
+    success_probability_per_base: float
+    jackpot_probability_per_base: float = 0.0
+    policy_steps: list[CraftPolicyStep] = Field(default_factory=list)
+    jackpot_triggers: list[str] = Field(default_factory=list)
+
+
+class CraftPlanV2Result(PricedReport):
+    fracture_transfer: TransferPreview | None = None
+    solver: Literal["hypergraph_ssp_v2"] = "hypergraph_ssp_v2"
+    base_type: str
+    base_group_slug: str
+    item_level: int
+    league: str = DEFAULT_LEAGUE
+    want_targets: list[str] = Field(default_factory=list)
+    flex_groups: list[FlexTargetGroupResult] = Field(default_factory=list)
+    jackpots: list[JackpotValuationResult] = Field(default_factory=list)
+    target_descriptions: list[str] = Field(default_factory=list)
+    base_cost_exalted: float = 0.0
+    expected_cost_exalted: float
+    gross_expected_cost_exalted: float
+    expected_jackpot_credit_exalted: float = 0.0
+    expected_cost_divine: float | None = None
+    p50_cost_exalted: float
+    p80_cost_exalted: float
+    p95_cost_exalted: float
+    expected_clicks: float
+    expected_restarts: float
+    success_probability_per_base: float | None = None
+    jackpot_probability_per_base: float = 0.0
+    recommended_profile: Literal["optimal_ev", "safe_steady", "low_click"] = "optimal_ev"
+    profiles: dict[str, CraftProfilePlan] = Field(default_factory=dict)
+    policy_steps: list[CraftPolicyStep] = Field(default_factory=list)
+    candidate_actions: list[CraftActionEval] = Field(default_factory=list)
+    trade_vs_craft: TradeVsCraftComparison | None = None
+    state_count: int = 0
+    action_count: int = 0
+    blocked_groups: list[str] = Field(default_factory=list)
+    blocked_weight: int = 0
     warnings: list[str] = Field(default_factory=list)

@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
-import io
 import json
 import os
 import tempfile
@@ -37,6 +35,7 @@ from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
+from snapshot_io import write_gzip_json
 
 from poe2brain.config import (
     DEFAULT_BUILD_INDEX_MANIFEST_URL,
@@ -47,7 +46,7 @@ from poe2brain.config import (
     USER_AGENT,
 )
 from poe2brain.http import Poe2HttpClient
-from poe2brain.knowledge.meta import MetaService
+from poe2brain.knowledge.meta import MetaService, compute_ascendancy_cohort_shares
 from poe2brain.ninja.service import (
     NinjaBuildsService,
     _derive_mobility_and_chase,
@@ -64,15 +63,25 @@ def _is_closed_batch_build_url(raw_url: str) -> bool:
     return host in _CLOSED_BATCH_HOSTS
 
 
-def _write_deterministic_gzip_json(path: Path, payload: Mapping[str, Any]) -> str:
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=9, mtime=0) as gz:
-        gz.write(raw_json)
-    blob = buf.getvalue()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(blob)
-    return hashlib.sha256(blob).hexdigest()
+def _merge_slice(
+    slices: dict[tuple[str, str], list[dict[str, Any]]],
+    payload: Mapping[str, Any],
+    manifest_entry: Mapping[str, Any],
+) -> None:
+    rows = payload.get("builds")
+    if not isinstance(rows, list):
+        return
+    league = payload.get("league") or manifest_entry.get("league")
+    slug = (
+        manifest_entry.get("league_slug")
+        or payload.get("league_slug")
+        or normalize_league_slug(league)
+    )
+    mode = manifest_entry.get("mode") or payload.get("mode") or "sc_trade"
+    if league and normalize_league_slug(league) == slug:
+        for row in rows:
+            row.setdefault("league", league)
+    slices.setdefault((slug, mode), []).extend(rows)
 
 
 def _load_previous_from_dir(prev_dir: Path) -> dict[tuple[str, str], list[dict[str, Any]]]:
@@ -85,14 +94,7 @@ def _load_previous_from_dir(prev_dir: Path) -> dict[tuple[str, str], list[dict[s
                 payload = json.load(fh)
         except (OSError, ValueError):
             continue
-        builds = payload.get("builds") or []
-        if not isinstance(builds, list):
-            continue
-        lslug = str(payload.get("league_slug") or "") or normalize_league_slug(
-            str(payload.get("league") or DEFAULT_LEAGUE)
-        )
-        mode = str(payload.get("mode") or "sc_trade")
-        slices.setdefault((lslug, mode), []).extend(builds)
+        _merge_slice(slices, payload, {})
     return slices
 
 
@@ -127,14 +129,7 @@ def _load_previous_from_manifest_url(
         except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
             print(f"[sync_build_index] Skipped previous slice {asset}: {exc}")
             continue
-        lslug = str(
-            sl.get("league_slug")
-            or normalize_league_slug(str(payload.get("league") or DEFAULT_LEAGUE))
-        )
-        mode = str(sl.get("mode") or payload.get("mode") or "sc_trade")
-        builds = payload.get("builds") or []
-        if isinstance(builds, list):
-            slices.setdefault((lslug, mode), []).extend(builds)
+        _merge_slice(slices, payload, sl)
     return slices
 
 
@@ -239,6 +234,8 @@ def _summarize_ggg_mode_ladder(
 ) -> dict[str, Any]:
     asc_counts: dict[str, int] = {}
     cls_counts: dict[str, int] = {}
+    lv90_asc_counts: dict[str, int] = {}
+    lv90_total = 0
     leaders: list[dict[str, Any]] = []
     lv100 = 0
     dead_cnt = 0
@@ -255,6 +252,10 @@ def _summarize_ggg_mode_ladder(
         levels.append(lvl)
         if lvl >= 100:
             lv100 += 1
+        if lvl >= 90:
+            lv90_total += 1
+            if asc_name:
+                lv90_asc_counts[asc_name] = lv90_asc_counts.get(asc_name, 0) + 1
         if row.get("dead"):
             dead_cnt += 1
         cls_counts[base_cls] = cls_counts.get(base_cls, 0) + 1
@@ -275,16 +276,17 @@ def _summarize_ggg_mode_ladder(
                 }
             )
 
-    sampled = max(1, sum(cls_counts.values()))
+    sampled_count = sum(cls_counts.values())
+    sampled = max(1, sampled_count)
     asc_shares = [
-        {
-            "ascendancy_name": asc,
-            "class_name": meta_svc._asc_to_class[asc],
-            "share_pct": round((cnt / sampled) * 100.0, 2),
-            "character_count": cnt,
-            "trend": 0,
-        }
-        for asc, cnt in sorted(asc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        entry.model_dump()
+        for entry in compute_ascendancy_cohort_shares(
+            asc_counts=asc_counts,
+            sampled_total=sampled_count,
+            lv90_asc_counts=lv90_asc_counts,
+            lv90_total=lv90_total,
+            asc_to_class=meta_svc._asc_to_class,
+        )
     ]
     cls_shares = [
         {
@@ -358,6 +360,12 @@ def _load_community_submissions(
     return merged
 
 
+_POB_STATS = (
+    "effective_dps", "total_dps", "combined_dps", "full_dps",
+    "total_ehp", "life", "energy_shield", "mana", "spirit",
+)
+
+
 def _hydrate_pob_record(
     *,
     code: str,
@@ -375,6 +383,12 @@ def _hydrate_pob_record(
     insp = inspect_pob2_xml_or_code(code)
     pob_hash = compute_pob_hash(code)
     rec: dict[str, Any] = dict(existing or {})
+    # A repeated guide code can omit PlayerStat. Preserve its native audit on cache hits.
+    same_audit = (
+        rec.get("pob_hash") == pob_hash
+        and rec.get("audit_patch") == POE2_PATCH
+        and rec.get("dewatered_dps") is not None
+    )
     rec.update(
         {
             "account": account,
@@ -388,7 +402,7 @@ def _hydrate_pob_record(
             "class_name": insp.class_name,
             "ascendancy_name": insp.ascendancy_name or rec.get("ascendancy_name"),
             "level": insp.level,
-            "main_skill": insp.main_skill or rec.get("main_skill"),
+            "main_skill": rec["main_skill"] if same_audit else insp.main_skill,
             "active_skills": insp.active_skills,
             "support_gems": insp.support_gems,
             "unique_items": insp.unique_items,
@@ -396,20 +410,13 @@ def _hydrate_pob_record(
             "keystones": insp.keystones,
             "ascendancy_notables": insp.ascendancy_notables,
             "anoints": insp.anoints,
-            "total_dps": insp.total_dps,
-            "combined_dps": insp.combined_dps,
-            "full_dps": insp.full_dps,
-            "effective_dps": insp.effective_dps,
-            "total_ehp": insp.total_ehp,
-            "life": insp.life,
-            "energy_shield": insp.energy_shield,
-            "mana": insp.mana,
-            "spirit": insp.spirit,
             "ninja_url": ninja_url,
             "pob_hash": pob_hash,
             "pob_code": code,
         }
     )
+    if not same_audit:
+        rec.update({key: getattr(insp, key) for key in _POB_STATS})
     if experience is not None:
         rec["experience"] = experience
     if rank is not None:
@@ -417,7 +424,7 @@ def _hydrate_pob_record(
     mob_tags, chase_uniques = _derive_mobility_and_chase(rec)
     rec["mobility_tags"] = mob_tags
     rec["t0_chase_uniques"] = chase_uniques
-    if existing is not None and existing.get("pob_hash") != pob_hash:
+    if existing is not None and not same_audit:
         for k in (
             "dewatered_dps",
             "dps_inflation_pct",
@@ -442,11 +449,7 @@ def _enrich_records_with_pob2(
         r
         for r in records
         if r.get("pob_code")
-        and (
-            force_reaudit
-            or r.get("dewatered_dps") is None
-            or r.get("audit_patch") != POE2_PATCH
-        )
+        and (force_reaudit or r.get("dewatered_dps") is None or r.get("audit_patch") != POE2_PATCH)
     ]
     if not needs_audit or max_audits <= 0:
         return 0
@@ -468,6 +471,10 @@ def _enrich_records_with_pob2(
                     audit = svc.audit_build(slot="index_enrich")
                     sus = audit.sustainable_pinnacle_stats
                     cached = {
+                        **audit.raw_stats.model_dump(
+                            include=set(_POB_STATS),
+                            exclude_unset=True,
+                        ),
                         "dewatered_dps": round(float(sus.effective_dps), 2),
                         "dps_inflation_pct": round(float(audit.dps_inflation_pct), 2),
                         "dewatered_ehp": round(float(sus.total_ehp), 2),
@@ -481,8 +488,7 @@ def _enrich_records_with_pob2(
                         "item_rarity_pct": round(float(sus.item_rarity_pct), 1),
                         "audit_patch": POE2_PATCH,
                     }
-                    if sus.main_skill and float(sus.effective_dps) > 0:
-                        cached["main_skill"] = sus.main_skill
+                    cached["main_skill"] = sus.main_skill
                     audited += 1
                 except Exception as exc:
                     print(
@@ -626,7 +632,11 @@ def sync_build_index(
         elif previous_manifest_url:
             slices.update(_load_previous_from_manifest_url(client, previous_manifest_url))
 
-        if not slices and bootstrap_file is not None and bootstrap_file.is_file():
+        if (
+            not slices.get((league_slug, "sc_trade"))
+            and bootstrap_file is not None
+            and bootstrap_file.is_file()
+        ):
             with gzip.open(bootstrap_file, "rt", encoding="utf-8") as fh:
                 b_payload = json.load(fh)
             b_patch = str(b_payload.get("patch") or POE2_PATCH)
@@ -637,7 +647,9 @@ def sync_build_index(
                     row["audit_patch"] = b_patch
                 row["live_refreshed"] = False
                 b_rows.append(row)
-            slices[(league_slug, "sc_trade")] = b_rows
+            b_payload["builds"] = b_rows
+            b_payload.setdefault("league", base_league)
+            _merge_slice(slices, b_payload, {})
             print(f"[sync_build_index] Bootstrapped {len(b_rows)} records from {bootstrap_file}.")
 
         by_slice: dict[tuple[str, str], dict[tuple[str, str], dict[str, Any]]] = {}
@@ -709,9 +721,7 @@ def sync_build_index(
                         "updated_at": updated_at,
                         "modes": ladder_modes,
                     }
-                    ladder_sha = _write_deterministic_gzip_json(
-                        out_dir / ladder_asset_name, ladder_payload
-                    )
+                    ladder_sha = write_gzip_json(out_dir / ladder_asset_name, ladder_payload)
                     print(
                         f"[sync_build_index] Wrote {ladder_asset_name} "
                         f"({len(ladder_modes)} GGG ladder modes)."
@@ -745,6 +755,19 @@ def sync_build_index(
                     eff_league_name = sub_family.get(eff_mode, family["sc_trade"])[0]
                     eff_slug = normalize_league_slug(eff_league_name)
                     bucket = by_slice.setdefault((eff_slug, eff_mode), {})
+
+                    if (
+                        src_url.startswith("https://poe2brain.clifan.com/guides/")
+                        and src_url.endswith("/PoB2_ShareCode.txt")
+                        and not inline_code
+                    ):
+                        try:
+                            response = client.get_response(src_url)
+                            response.raise_for_status()
+                            inline_code = response.text.strip()
+                        except httpx.HTTPError as exc:
+                            print(f"[sync_build_index] Guide unavailable {src_url}: {exc}")
+                            continue
 
                     if inline_code:
                         acct = str(sub.get("account") or "community").strip()
@@ -831,10 +854,22 @@ def sync_build_index(
             )
             if not records:
                 continue
-            disp_league = family.get(sl_mode, family["sc_trade"])[0]
+            # Old manifests mislabeled prior leagues. Recover the family from matching rows.
+            slice_family = family
+            if sl_league != league_slug:
+                historical = next(
+                    (
+                        r["league"]
+                        for r in records
+                        if r.get("league") and normalize_league_slug(r["league"]) == sl_league
+                    ),
+                    sl_league,
+                )
+                _, slice_family = _league_family_specs(historical)
+            disp_league = slice_family.get(sl_mode, slice_family["sc_trade"])[0]
             slice_sources = sorted({str(r.get("source") or "build_index") for r in records})
-            all_sources.update(slice_sources)
             if sl_league == league_slug:
+                all_sources.update(slice_sources)
                 modes_summary[sl_mode] = len(records)
 
             asset_name = f"builds_{sl_league}_{sl_mode}.json.gz"
@@ -850,7 +885,7 @@ def sync_build_index(
                 "sources": slice_sources,
                 "builds": records,
             }
-            sha = _write_deterministic_gzip_json(asset_path, slice_payload)
+            sha = write_gzip_json(asset_path, slice_payload)
             if sl_league == league_slug:
                 league_slice_paths.append(asset_path)
 
@@ -896,7 +931,7 @@ def sync_build_index(
             "updated_at": updated_at,
             "default_league": base_league,
             "default_league_slug": league_slug,
-            "web_index_asset": "web_builds.json",
+            **({"web_index_asset": "web_builds.json"} if league_slice_paths else {}),
             "slices": manifest_slices,
         }
         if ladder_asset_name and ladder_sha:

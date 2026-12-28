@@ -23,16 +23,16 @@ def test_spell_amulet_search_finds_a_high_roll_or_two_supporting_affixes(
     original = deepcopy(weights.trade2_weighted_filter)
     queries = dict(targeted_upgrade_queries(weights))
     spell_levels = "explicit.stat_124131830"
-    cast_speed = "explicit.stat_2891184298"
+    spell_damage = "explicit.stat_2974417149"
     assert queries["high_impact_affix"]["query"]["stats"] == [
-        {"type": "and", "filters": [{"id": spell_levels, "value": {"min": 3}}]}
+        {"type": "and", "filters": [{"id": spell_damage, "value": {"min": 40}}]}
     ]
     assert queries["paired_affixes"]["query"]["stats"] == [
         {
             "type": "and",
             "filters": [
+                {"id": spell_damage, "value": {"min": 31}},
                 {"id": spell_levels, "value": {"min": 2}},
-                {"id": cast_speed, "value": {"min": 14}},
             ],
         }
     ]
@@ -50,6 +50,26 @@ def test_projectile_spell_can_use_either_equivalent_skill_level_stat(
     shared_pob_service.create_character("Sorceress", "Stormweaver", level=87, slot="uq_spark")
     shared_pob_service.set_gem_links(["Spark 20/20"], slot="uq_spark", include_in_full_dps=False)
     weights = shared_pob_service.compute_slot_trade_weights("Amulet", build_slot="uq_spark")
+    # With 1.0.1's 14–48% spell damage roll, it wins the primary search.
+    queries = dict(targeted_upgrade_queries(weights))
+    assert queries["high_impact_affix"]["query"]["stats"] == [
+        {"type": "and", "filters": [{"id": "explicit.stat_2974417149", "value": {"min": 40}}]}
+    ]
+    levels, damage = queries["paired_affixes"]["query"]["stats"]
+    assert damage["filters"] == [{"id": "explicit.stat_2974417149", "value": {"min": 31}}]
+    assert levels["type"] == "count" and levels["value"] == {"min": 1}
+    assert {f["id"]: f["value"]["min"] for f in levels["filters"]} == {
+        "explicit.stat_1202301673": 2,
+        "explicit.stat_124131830": 2,
+    }
+
+    # With the damage affix already on the build, level rolls take priority.
+    shared_pob_service.equip_item(
+        "Rarity: RARE\nSpark Focus\nAttuned Wand\nImplicits: 0\n100% increased Spell Damage",
+        target_slot="Weapon 1",
+        slot="uq_spark",
+    )
+    weights = shared_pob_service.compute_slot_trade_weights("Amulet", build_slot="uq_spark")
     queries = dict(targeted_upgrade_queries(weights))
     for strategy, level in [("high_impact_affix", 3), ("paired_affixes", 2)]:
         group = queries[strategy]["query"]["stats"][0]
@@ -63,7 +83,7 @@ def test_projectile_spell_can_use_either_equivalent_skill_level_stat(
 def test_attack_and_defence_queries_use_the_selected_build_and_objective(
     shared_pob_service: BuildService,
 ) -> None:
-    fixture = Path(__file__).parents[1] / "benchmarks" / "fixtures" / "amazon_ice_shot_0_5_5.xml"
+    fixture = Path(__file__).parents[1] / "benchmarks" / "fixtures" / "amazon_ice_shot.xml"
     shared_pob_service.load_build(fixture, slot="uq_amazon")
     offence = shared_pob_service.compute_slot_trade_weights("Weapon 1", build_slot="uq_amazon")
     defence = shared_pob_service.compute_slot_trade_weights(
@@ -94,21 +114,22 @@ def test_physical_attack_weapon_searches_equipped_panel_dps_and_an_independent_a
     shared_pob_service.create_character("Warrior", "Titan", level=87, slot="uq_titan")
     shared_pob_service.equip_item(mace, target_slot="Weapon 1", slot="uq_titan")
     shared_pob_service.set_gem_links(
-        ["Earthshatter 19/20", "Brutality I 1/0", "Heft 1/0", "Heavy Swing 1/0"],
+        ["Earthshatter 19/20", "Pure Brutality 1/0", "Heft 1/0", "Heavy Swing 1/0"],
         slot="uq_titan",
         include_in_full_dps=False,
     )
     weights = shared_pob_service.compute_slot_trade_weights(
         "Weapon 1", build_slot="uq_titan", max_price_exalted=200
     )
-    assert weights.equipped_physical_dps == 504
+    assert weights.equipped_physical_dps == 468.13
     queries = dict(targeted_upgrade_queries(weights))
     assert set(queries) == {"physical_dps", "paired_affixes"}
     panel = queries["physical_dps"]["query"]
-    assert panel["filters"]["equipment_filters"]["filters"]["pdps"] == {"min": 504}
+    assert panel["filters"]["equipment_filters"]["filters"]["pdps"] == {"min": 468.1}
     assert panel["filters"]["type_filters"]["filters"]["category"] == {"option": "weapon.onemace"}
     assert panel["filters"]["trade_filters"]["filters"]["price"] == {"max": 200}
     assert not panel["stats"]
+    assert queries["physical_dps"]["sort"] == {"pdps": "desc"}
     assert "equipment_filters" not in queries["paired_affixes"]["query"]["filters"]
     assert len(queries["paired_affixes"]["query"]["stats"][0]["filters"]) == 2
     equipment = {"pdps": {"min": 600, "max": 800}}
@@ -161,10 +182,14 @@ def test_single_slot_ranks_targeted_listings_before_applying_return_limit(
         first = query["stats"][0]
         if first["type"] == "count":
             matches = ["broad"]
-            assert sort == {"price": "desc"}
+            assert sort == {"stat.explicit.stat_2974417149": "desc"}
         else:
-            assert sort == {"price": "asc"}
-            matches = ["level", "safer"] if first["filters"][0]["value"]["min"] == 3 else ["pair"]
+            if first["filters"][0]["value"]["min"] == 40:
+                assert sort == {"stat.explicit.stat_2974417149": "desc"}
+                matches = ["level", "safer"]
+            else:
+                assert sort == {"stat.explicit.stat_2974417149": "desc"}
+                matches = ["pair"]
         return TradeSearchResponse(
             id=matches[0],
             total=len(matches),
@@ -198,6 +223,10 @@ def test_single_slot_ranks_targeted_listings_before_applying_return_limit(
             assert [c.listing.listing_id for c in report.candidates] == [expected]
             assert report.candidates[0].trade_url == f"trade/{source}"
             assert report.trade_url == "trade/broad"
+            assert report.best_under_cap_id == "safer"
+            assert report.best_value_id == "pair"
+            assert report.candidates[0].pareto_optimal
+            assert report.candidates[0].best_value == by_value
 
 
 def test_search_upgrade_listings_handles_single_per_page_with_both_price_ends() -> None:
@@ -248,3 +277,87 @@ def test_sceptre_replacement_matches_actual_equip_with_a_focus(
     assert diff.full_dps_before == before.effective_dps < actual.effective_dps
     assert diff.full_dps_after == actual.effective_dps
     assert diff.total_ehp_after == actual.total_ehp == before.total_ehp
+
+
+def test_equipped_slot_spirit_falls_back_to_raw_text_without_explain_calc() -> None:
+    from poe2brain.pob.upgrades import _equipped_slot_spirit
+
+    items = [
+        {
+            "slot": "Body Armour",
+            "name": "Equipped Vest",
+            "base": "Sleek Jacket",
+            "raw": "Rarity: RARE\nEquipped Vest\nSleek Jacket\nImplicits: 0\n+45 to Spirit",
+        }
+    ]
+
+    class _NoExplainService:
+        pass
+
+    class _FailingExplainService:
+        def explain_calc(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("bridge unavailable")
+
+    assert _equipped_slot_spirit(_NoExplainService(), "Body Armour", "main", items) == 45  # type: ignore[arg-type]
+    assert _equipped_slot_spirit(_FailingExplainService(), "Body Armour", "main", items) == 45  # type: ignore[arg-type]
+
+
+def test_pathfinder_bow_under_two_ex_samples_power_before_price(pob_daemon_socket):
+    trade = Mock(spec=Trade2Client)
+    orders = []
+
+    def search(payload, *, league, securable_only, sort):
+        orders.append(sort)
+        filters = payload["query"]["filters"]
+        assert filters["trade_filters"]["filters"]["price"]["max"] == 2
+        assert filters["req_filters"]["filters"]["lvl"]["max"] == 53
+        ids = ["cheap"] if sort != {"pdps": "desc"} else ["over", "peak"]
+        return TradeSearchResponse(id="bows", result=ids, total=150, trade_url="trade/bows")
+
+    trade.search.side_effect = search
+    trade.fetch.side_effect = lambda ids, **kw: ids
+
+    def listing(key):
+        price = {"cheap": 0.1, "peak": 2, "over": 3}[key]
+        roll = {"cheap": 10, "peak": 120, "over": 160}[key]
+        return TradeListing(
+            listing_id=key,
+            base_type="Tribal Bow",
+            price_amount=price,
+            price_currency="exalted",
+            price_exalted=price,
+            fee=1,
+            account_name=key,
+            pob_item_text=(f"Rarity: Rare\n{key}\nTribal Bow\nImplicits: 0\n"
+                           f"{roll}% increased Physical Damage"),
+        )
+
+    trade.parse_listings.side_effect = lambda ids, **kw: [listing(key) for key in ids]
+    with BuildService(
+        bridge=Pob2Bridge(socket_path=pob_daemon_socket), owns_bridge=True, trade_client=trade
+    ) as svc:
+        svc.create_character("Ranger", "Pathfinder", level=53, slot="uq_bow")
+        svc.equip_item(
+            "Rarity: NORMAL\nTribal Bow\nImplicits: 0", target_slot="Weapon 1", slot="uq_bow"
+        )
+        svc.set_gem_links(["Lightning Arrow 12"], slot="uq_bow", include_in_full_dps=False)
+
+        def sample(sort):
+            return svc.find_live_slot_upgrades(
+                "Weapon 1",
+                build_slot="uq_bow",
+                max_price_exalted=2,
+                normalize_craft_topoff=False,
+                candidate_limit=1,
+                sort=sort,
+            )
+
+        best = sample(None)
+        assert orders[0] == {"pdps": "desc"} and {"price": "asc"} not in orders
+        assert best.candidates[0].listing.listing_id == "peak"
+        orders.clear()
+        cheap = sample("price_asc")
+        assert orders == [{"price": "asc"}]
+        assert cheap.candidates[0].listing.listing_id == "cheap"
+        assert (best.candidates[0].upgrade_diff.full_dps_delta >
+                cheap.candidates[0].upgrade_diff.full_dps_delta)

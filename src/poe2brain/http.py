@@ -9,23 +9,25 @@ import logging
 import math
 import os
 import re
-import tempfile
 import threading
 import time
 import webbrowser
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
-from poe2brain import impersonate
+from poe2brain import impersonate, snapshot_cache
 from poe2brain.config import GGG_TRADE2_WEB_BASE_URL, USER_AGENT, get_http_cache_dir
 
 RATE_LIMIT_SAFETY_BUFFER_SECONDS: float = 1.0
+TRADE_SEARCH_INTERVAL = 3.0
+TRADE_MAX_WAIT = 12.0
 MAX_QUERY_PARAM_BYTES: int = 4096
 OPEN_BROWSER_ON_CHALLENGE_ENV: str = "POE2BRAIN_OPEN_BROWSER_ON_CHALLENGE"
 
@@ -38,6 +40,15 @@ _CF_HTML_CHALLENGE_MARKERS: tuple[str, ...] = (
     "cf-challenge",
     'id="challenge-error-text"',
 )
+
+
+class TradeRateLimited(httpx.HTTPError):
+    def __init__(self, seconds: float):
+        self.retry_after = math.ceil(seconds)
+        super().__init__(
+            f"Trade2 IP rate limit. Wait {self.retry_after}s before live requests or opening "
+            "links. Use poe2 trade link --offline to prepare links without spending quota."
+        )
 
 
 class BrowserVerificationRequired(RuntimeError):
@@ -62,7 +73,7 @@ def should_auto_open_browser(open_browser: bool | None = None) -> bool:
 def open_browser_handoff(url: str) -> bool:
     try:
         return bool(webbrowser.open(url))
-    except Exception:
+    except (webbrowser.Error, OSError):
         return False
 
 
@@ -77,18 +88,14 @@ def is_cloudflare_challenge(response: httpx.Response) -> bool:
     if any(marker in body_low for marker in _CF_HTML_CHALLENGE_MARKERS):
         return True
     cf_header = bool(
-        response.headers.get("cf-ray")
-        or "cloudflare" in response.headers.get("server", "").lower()
+        response.headers.get("cf-ray") or "cloudflare" in response.headers.get("server", "").lower()
     )
     return (cf_header or "cloudflare" in body_low) and (
-        "<title>just a moment" in body_low
-        or "attention required! | cloudflare" in body_low
+        "<title>just a moment" in body_low or "attention required! | cloudflare" in body_low
     )
 
 
-def check_browser_challenge(
-    response: httpx.Response, *, browser_url: str | None = None
-) -> None:
+def check_browser_challenge(response: httpx.Response, *, browser_url: str | None = None) -> None:
     if not is_cloudflare_challenge(response):
         return
 
@@ -144,16 +151,18 @@ class RateLimitWindow:
     max_hits: int
     window_seconds: float
     ban_penalty_seconds: float
-    current_hits: int = 0
+    current_hits: int | None = None
     active_ban_seconds: float = 0.0
 
     @property
-    def remaining_hits(self) -> int:
+    def remaining_hits(self) -> int | None:
+        if self.current_hits is None:
+            return None
         return max(0, self.max_hits - self.current_hits)
 
     @property
     def is_exhausted(self) -> bool:
-        return self.current_hits >= self.max_hits or self.active_ban_seconds > 0
+        return self.remaining_hits == 0 or self.active_ban_seconds > 0
 
     def required_delay(
         self,
@@ -163,7 +172,7 @@ class RateLimitWindow:
     ) -> float:
         if self.active_ban_seconds > 0:
             return self.active_ban_seconds + safety_buffer
-        if self.current_hits >= self.max_hits:
+        if self.remaining_hits == 0:
             remaining_window = self.window_seconds
             if window_elapsed_seconds is not None:
                 remaining_window = max(0.0, self.window_seconds - window_elapsed_seconds)
@@ -194,10 +203,7 @@ def parse_rate_limit_headers(headers: Mapping[str, str]) -> list[RateLimitWindow
     rules_raw = lower.get("x-rate-limit-rules", "")
     rules = [r.strip() for r in rules_raw.split(",") if r.strip()]
     if not rules:
-        if "x-rate-limit-ip" in lower or "x-rate-limit-ip-state" in lower:
-            rules = ["Ip"]
-        else:
-            return []
+        rules = ["Ip", "Account"]
 
     windows: list[RateLimitWindow] = []
     for rule in rules:
@@ -217,7 +223,7 @@ def parse_rate_limit_headers(headers: Mapping[str, str]) -> list[RateLimitWindow
             elif win_s in state_by_window:
                 cur_hits, active_ban_s = state_by_window[win_s]
             else:
-                cur_hits, active_ban_s = 0, 0.0
+                cur_hits, active_ban_s = None, 0.0
             windows.append(
                 RateLimitWindow(
                     rule=rule,
@@ -275,6 +281,8 @@ def infer_ggg_bucket(url: str, headers: Mapping[str, str] | None = None) -> str:
 class _BucketState:
     windows: list[RateLimitWindow] = field(default_factory=list)
     blocked_until: float = 0.0
+    observed_at: float | None = None
+    observed_clock: float = 0.0
     timestamps: deque[float] = field(default_factory=deque)
 
 
@@ -338,10 +346,40 @@ class GGGRateLimiter:
         with self._sync_lock:
             state = self._bucket(bucket)
             delay = self._pending_delay_locked(state, ts)
+            if bucket in {"trade-search-request-limit", "trade-fetch-request-limit"}:
+                # Share the server cooldown across independent CLI and MCP processes.
+                if self is DEFAULT_GGG_RATE_LIMITER:
+                    key = f"www.pathofexile.com:{bucket}"
+                    cached = _read_cache_envelope(
+                        _cache_file_path(key, get_http_cache_dir() / "rate_limits")
+                    )
+                    if cached:
+                        observed, data = cached
+                        now_epoch = time.time()
+                        delay = max(delay, data["available"] - now_epoch)
+                        if bucket == "trade-search-request-limit":
+                            delay = max(delay, observed + TRADE_SEARCH_INTERVAL - now_epoch)
+                        for window in data["windows"]:
+                            if window["remaining"] == 1 and window["limit"] > 1:
+                                delay = max(delay, observed + window["seconds"] - now_epoch)
+                if state.windows and state.timestamps and bucket == "trade-search-request-limit":
+                    delay = max(delay, state.timestamps[-1] + TRADE_SEARCH_INTERVAL - ts)
             if delay <= 0:
                 state.timestamps.append(ts)
                 return 0.0
             return delay
+
+    def observe_response(self, response: httpx.Response, *, url: str, bucket: str) -> None:
+        delay = self.update_from_headers(response.headers, url=url, bucket=bucket)
+        if (
+            response.status_code == 429
+            and bucket.startswith("trade-")
+            and not delay
+            and not is_cloudflare_challenge(response)
+        ):
+            self.update_from_headers(
+                {"Retry-After": str(TRADE_SEARCH_INTERVAL)}, url=url, bucket=bucket
+            )
 
     def update_from_headers(
         self,
@@ -367,7 +405,7 @@ class GGGRateLimiter:
             for win in windows:
                 if win.active_ban_seconds > 0:
                     delay = max(delay, win.active_ban_seconds + self.safety_buffer)
-                elif win.current_hits >= win.max_hits and win.max_hits > 0:
+                elif win.remaining_hits == 0 and win.max_hits > 0:
                     in_win = [t for t in state.timestamps if ts - t < win.window_seconds]
                     if len(in_win) >= win.max_hits:
                         elapsed = ts - in_win[-win.max_hits]
@@ -383,7 +421,33 @@ class GGGRateLimiter:
 
             if delay > 0:
                 state.blocked_until = max(state.blocked_until, ts + delay)
-            return delay
+            if self is not DEFAULT_GGG_RATE_LIMITER or (not windows and delay == 0):
+                return delay
+
+            # Save only quota data. URLs and request headers can contain private query text.
+            host = urlparse(url).hostname
+            key = f"{host}:{resolved_bucket}"
+            observed = time.time()
+            state.observed_at = observed
+            state.observed_clock = ts
+            data = {
+                "host": host,
+                "bucket": resolved_bucket,
+                "policy": infer_ggg_bucket(url, headers) if url else resolved_bucket,
+                "available": observed + self._pending_delay_locked(state, ts),
+                "windows": [
+                    {
+                        "rule": win.rule,
+                        "seconds": win.window_seconds,
+                        "limit": win.max_hits,
+                        "remaining": win.remaining_hits,
+                    }
+                    for win in windows
+                ],
+            }
+            path = _cache_file_path(key, get_http_cache_dir() / "rate_limits")
+        _write_cache_envelope(path, key, data, observed)
+        return delay
 
     def acquire_sync(self, bucket: str) -> float:
         total_slept = 0.0
@@ -391,6 +455,8 @@ class GGGRateLimiter:
             wait_s = self._try_acquire(bucket)
             if wait_s <= 0:
                 return total_slept
+            if bucket.startswith("trade-") and total_slept + wait_s > TRADE_MAX_WAIT:
+                raise TradeRateLimited(wait_s)
             _LOG.warning("GGG rate limit for %s. Waiting %.1f seconds.", bucket, wait_s)
             self._sleep_sync(wait_s)
             total_slept += wait_s
@@ -401,6 +467,8 @@ class GGGRateLimiter:
             wait_s = self._try_acquire(bucket)
             if wait_s <= 0:
                 return total_slept
+            if bucket.startswith("trade-") and total_slept + wait_s > TRADE_MAX_WAIT:
+                raise TradeRateLimited(wait_s)
             _LOG.warning("GGG rate limit for %s. Waiting %.1f seconds.", bucket, wait_s)
             await self._sleep_async(wait_s)
             total_slept += wait_s
@@ -409,8 +477,52 @@ class GGGRateLimiter:
         with self._sync_lock:
             return list(self._bucket(bucket).windows)
 
+    def inspect_limits(self) -> list[dict[str, Any]]:
+        """Merge the last GGG observations with requests made since the response."""
+        now = time.time()
+        rows = []
+        for path in sorted((get_http_cache_dir() / "rate_limits").glob("*.json")):
+            snapshot = _read_cache_envelope(path)
+            if snapshot is None:
+                continue
+            observed, data = snapshot
+            available = data.pop("available")
+            elapsed = now - observed
+            pending = []
+            with self._sync_lock:
+                state = self._buckets.get(data["bucket"])
+                if state and state.observed_at == observed:
+                    ts = self._clock()
+                    available = now + self._pending_delay_locked(state, ts)
+                    elapsed = ts - state.observed_clock
+                    pending = [ts - t for t in state.timestamps if t > state.observed_clock]
+            counts = []
+            for win in data["windows"]:
+                remaining = win["remaining"]
+                if elapsed >= win["seconds"]:
+                    remaining = win["limit"]
+                if remaining is not None:
+                    remaining = max(0, remaining - sum(age < win["seconds"] for age in pending))
+                win["remaining"] = remaining
+                counts.append(remaining)
+            remaining = min(counts) if counts and None not in counts else None
+            next_time = datetime.fromtimestamp(max(now, available), UTC)
+            rows.append(
+                {
+                    **data,
+                    "observed_at": datetime.fromtimestamp(observed, UTC).isoformat(),
+                    "remaining": 0 if available > now else remaining,
+                    "next_available_at": next_time.isoformat(),
+                }
+            )
+        return rows
+
 
 DEFAULT_GGG_RATE_LIMITER = GGGRateLimiter()
+
+
+def execute_rate_limits() -> dict[str, Any]:
+    return {"rate_limits": DEFAULT_GGG_RATE_LIMITER.inspect_limits()}
 
 
 def build_default_headers(extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -585,7 +697,7 @@ class Poe2HttpClient:
                     continue
                 raise
             if is_ggg:
-                self.rate_limiter.update_from_headers(resp.headers, url=url, bucket=bucket)
+                self.rate_limiter.observe_response(resp, url=url, bucket=bucket)
             resp = self._maybe_impersonated(
                 method, url, resp, params=params, headers=headers, json_body=json_body
             )
@@ -605,6 +717,10 @@ class Poe2HttpClient:
                     )
                     self.rate_limiter._sleep_sync(wait_s)
                 continue
+            if bucket.startswith("trade-") and resp.status_code == 429:
+                raise TradeRateLimited(
+                    self.rate_limiter.pending_delay(bucket) or TRADE_SEARCH_INTERVAL
+                )
             resp.raise_for_status()
             return resp.json()
         raise RuntimeError(f"Unreachable HTTP retry state for {url}")
@@ -641,7 +757,7 @@ class Poe2HttpClient:
                     continue
                 raise
             if is_ggg:
-                self.rate_limiter.update_from_headers(resp.headers, url=url, bucket=bucket)
+                self.rate_limiter.observe_response(resp, url=url, bucket=bucket)
             resp = await asyncio.to_thread(
                 self._maybe_impersonated,
                 method,
@@ -667,6 +783,10 @@ class Poe2HttpClient:
                     )
                     await self.rate_limiter._sleep_async(wait_s)
                 continue
+            if bucket.startswith("trade-") and resp.status_code == 429:
+                raise TradeRateLimited(
+                    self.rate_limiter.pending_delay(bucket) or TRADE_SEARCH_INTERVAL
+                )
             resp.raise_for_status()
             return resp.json()
         raise RuntimeError(f"Unreachable HTTP retry state for {url}")
@@ -820,8 +940,6 @@ def _canonical_cache_key(key_or_url: str, params: Mapping[str, Any] | None) -> s
 
 
 def _read_cache_envelope(path: Path) -> tuple[float, Any] | None:
-    if not path.is_file():
-        return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return float(raw["cached_at"]), raw["data"]
@@ -830,17 +948,11 @@ def _read_cache_envelope(path: Path) -> tuple[float, Any] | None:
 
 
 def _write_cache_envelope(path: Path, key: str, data: Any, now_epoch: float) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"cached_at": now_epoch, "key": key, "data": data}, ensure_ascii=False)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp_", suffix=".json")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+        snapshot_cache.write_atomic(path, payload.encode())
+    except OSError as exc:
+        _LOG.warning("Could not persist HTTP cache entry: %s", exc)
 
 
 def _stale_cache_entry(
@@ -876,7 +988,9 @@ def get_cached_json(
     force_refresh: bool = False,
     allow_stale_on_error: bool = True,
     now_fn: Callable[[], float] = time.time,
+    on_cache_hit: Callable[[float], None] | None = None,
 ) -> Any:
+    """Return JSON and optionally report the observation time of any reused response."""
     use_disk_cache = cache_dir is not None or (
         client is None or (client._sync_transport is None and client._async_transport is None)
     )
@@ -884,14 +998,12 @@ def get_cached_json(
     cache_path = _cache_file_path(cache_key, cache_dir=cache_dir) if use_disk_cache else None
     now_epoch = now_fn()
 
-    existing = (
-        None
-        if (force_refresh or cache_path is None)
-        else _read_cache_envelope(cache_path)
-    )
+    existing = None if (force_refresh or cache_path is None) else _read_cache_envelope(cache_path)
     if existing is not None:
         cached_at, data = existing
-        if now_epoch - cached_at <= ttl_seconds:
+        if snapshot_cache.fresh(cached_at, now_epoch, ttl_seconds):
+            if on_cache_hit:
+                on_cache_hit(cached_at)
             return data
 
     try:
@@ -907,11 +1019,15 @@ def get_cached_json(
                     http_client.close()
     except BrowserVerificationRequired:
         if allow_stale_on_error and existing is not None:
+            if on_cache_hit:
+                on_cache_hit(existing[0])
             return existing[1]
         raise
     except httpx.HTTPError as exc:
         stale = _stale_cache_entry(cache_path, exc, allow_stale_on_error)
         if stale is not None:
+            if on_cache_hit:
+                on_cache_hit(stale[0])
             return stale[1]
         raise
 
@@ -939,14 +1055,10 @@ async def aget_cached_json(
     cache_path = _cache_file_path(cache_key, cache_dir=cache_dir) if use_disk_cache else None
     now_epoch = now_fn()
 
-    existing = (
-        None
-        if (force_refresh or cache_path is None)
-        else _read_cache_envelope(cache_path)
-    )
+    existing = None if (force_refresh or cache_path is None) else _read_cache_envelope(cache_path)
     if existing is not None:
         cached_at, data = existing
-        if now_epoch - cached_at <= ttl_seconds:
+        if snapshot_cache.fresh(cached_at, now_epoch, ttl_seconds):
             return data
 
     try:

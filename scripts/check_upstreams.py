@@ -50,6 +50,9 @@ _COUNT_KEYS: tuple[str, ...] = (
     "crafting_levers_count",
     "runeforge_recipes_count",
     "skill_mechanics_count",
+    "passive_nodes_count",
+    "anoints_count",
+    "granted_skills_count",
     "spectres_count",
     "quest_rewards_count",
     "zh_build_names_count",
@@ -144,6 +147,27 @@ def check_upstreams(
             ((repoe_json.get("commit") or {}).get("committer") or {}).get("date") or ""
         )
 
+        ggg_tree_sha = ""
+        ggg_tree_date = ""
+        ggg_tree_tag = ""
+        try:
+            ggg_commit = gh.get(
+                f"{GITHUB_API_BASE}/repos/grindinggear/poe2-skilltree-export/commits/main"
+            )
+            if ggg_commit.status_code == 200:
+                ggg_json = ggg_commit.json()
+                ggg_tree_sha = str(ggg_json.get("sha") or "").strip()
+                ggg_tree_date = str(
+                    ((ggg_json.get("commit") or {}).get("committer") or {}).get("date") or ""
+                )
+            ggg_rel = gh.get(
+                f"{GITHUB_API_BASE}/repos/grindinggear/poe2-skilltree-export/releases/latest"
+            )
+            if ggg_rel.status_code == 200:
+                ggg_tree_tag = str(ggg_rel.json().get("tag_name") or "").strip()
+        except httpx.HTTPError:
+            pass
+
     active_league = DEFAULT_LEAGUE
     try:
         with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=15.0) as hc:
@@ -162,7 +186,12 @@ def check_upstreams(
         ee2_latest_sha and ee2_pinned and ee2_latest_sha.lower() != ee2_pinned.lower()
     )
     repoe_dt = _parse_iso(repoe_date)
-    repoe_changed = bool(repoe_dt and db_generated_dt and repoe_dt > db_generated_dt)
+    # Direct client refreshes never consume RePoE or advance the client's extraction
+    # timestamp. Keep the upstream revision visible without triggering empty rebuilds.
+    uses_repoe = db_meta.get("source_pipeline") != "direct-datc64"
+    repoe_changed = bool(uses_repoe and repoe_dt and db_generated_dt and repoe_dt > db_generated_dt)
+    ggg_tree_dt = _parse_iso(ggg_tree_date)
+    ggg_tree_changed = bool(ggg_tree_dt and db_generated_dt and ggg_tree_dt > db_generated_dt)
     league_changed = active_league.lower() != DEFAULT_LEAGUE.lower()
 
     expected_tree = "_".join(POE2_PATCH.split(".")[:2])
@@ -183,6 +212,11 @@ def check_upstreams(
         drift_reasons.append(
             f"repoe-fork/poe2 updated at `{repoe_date}` (`{repoe_latest_sha[:10]}`)"
         )
+    if ggg_tree_changed:
+        drift_reasons.append(
+            f"grindinggear/poe2-skilltree-export updated at `{ggg_tree_date}` "
+            f"(`{ggg_tree_sha[:10]}`, tag `{ggg_tree_tag or 'main'}`)"
+        )
     if ee2_changed:
         drift_reasons.append(
             f"Exiled-Exchange-2 moved `{ee2_pinned[:10]}` -> `{ee2_latest_sha[:10]}`"
@@ -198,7 +232,7 @@ def check_upstreams(
         "default_league": DEFAULT_LEAGUE,
         "detected_active_league": active_league,
         "drift_detected": bool(drift_reasons),
-        "gamedata_drift": bool(pob_changed or repoe_changed or ee2_changed),
+        "gamedata_drift": bool(pob_changed or repoe_changed or ee2_changed or ggg_tree_changed),
         "major_patch_or_league_shift": bool(newer_trees or league_changed),
         "drift_reasons": drift_reasons,
         "upstreams": {
@@ -219,8 +253,16 @@ def check_upstreams(
             "repoe": {
                 "latest_sha": repoe_latest_sha,
                 "latest_date": repoe_date,
-                "db_generated_at": db_meta.get("generated_at"),
+                "db_generated_at": db_meta.get("generated_at") if uses_repoe else None,
+                "used_by_build": uses_repoe,
                 "changed": repoe_changed,
+            },
+            "ggg_skilltree": {
+                "latest_tag": ggg_tree_tag,
+                "latest_sha": ggg_tree_sha,
+                "latest_date": ggg_tree_date,
+                "db_tree_version": db_meta.get("tree_version"),
+                "changed": ggg_tree_changed,
             },
         },
         "sqlite_meta": db_meta,
@@ -311,13 +353,32 @@ def apply_upstream_updates(
     detected_lg = str(report.get("detected_active_league") or "").strip()
     if apply_league and detected_lg and detected_lg != DEFAULT_LEAGUE:
         cfg_text = re.sub(
-            r'DEFAULT_LEAGUE:\s*str\s*=\s*os\.environ\.get\("POE2BRAIN_LEAGUE",\s*"[^"]+"\)',
-            f'DEFAULT_LEAGUE: str = os.environ.get("POE2BRAIN_LEAGUE", "{detected_lg}")',
+            r'CURRENT_LEAGUE\s*=\s*"[^"]+"',
+            f'CURRENT_LEAGUE = "{detected_lg}"',
             cfg_text,
             count=1,
         )
 
     config_path.write_text(cfg_text, encoding="utf-8")
+
+    fast_common_path = repo_root / "src" / "poe2brain" / "cli" / "_fast_common.py"
+    if fast_common_path.is_file():
+        fc_text = fast_common_path.read_text(encoding="utf-8")
+        if pob_latest and report["upstreams"]["pob2"]["changed"]:
+            fc_text = re.sub(
+                r'_POB2_PINNED_COMMIT_FALLBACK\s*=\s*"[^"]+"',
+                f'_POB2_PINNED_COMMIT_FALLBACK = "{pob_latest}"',
+                fc_text,
+                count=1,
+            )
+        if apply_league and detected_lg and detected_lg != DEFAULT_LEAGUE:
+            fc_text = re.sub(
+                r'_DEFAULT_LEAGUE_FALLBACK\s*=\s*"[^"]+"',
+                f'_DEFAULT_LEAGUE_FALLBACK = "{detected_lg}"',
+                fc_text,
+                count=1,
+            )
+        fast_common_path.write_text(fc_text, encoding="utf-8")
 
     ee2_latest = str(report["upstreams"]["ee2"]["latest_sha"] or "").strip()
     ee2_manifest_path = repo_root / "data" / "ee2" / "ee2_manifest.json"
@@ -325,7 +386,7 @@ def apply_upstream_updates(
         _refresh_bundled_ee2(ee2_latest, repo_root=repo_root)
 
     cache_root = get_cache_dir()
-    for subdir in ("repoe", "ee2"):
+    for subdir in ("repoe", "ee2", "tree"):
         for base in (cache_root / "gamedata_upstream", cache_root):
             target_cache = base / subdir
             if target_cache.is_dir():
@@ -367,6 +428,7 @@ def format_upstream_markdown(report: dict[str, Any]) -> str:
     pob = report["upstreams"]["pob2"]
     ee2 = report["upstreams"]["ee2"]
     repoe = report["upstreams"]["repoe"]
+    repoe_note = "RePoE2 datamine" if repoe["used_by_build"] else "Informational (direct-datc64)"
     drift = "DRIFT DETECTED" if report["drift_detected"] else "UP TO DATE"
 
     lines = [
@@ -385,13 +447,22 @@ def format_upstream_markdown(report: dict[str, Any]) -> str:
         (
             f"| `repoe-fork/poe2` | `{repoe['db_generated_at'] or 'n/a'}` | "
             f"`{repoe['latest_sha'][:10]}` (`{repoe['latest_date']}`) | "
-            f"`{repoe['changed']}` | RePoE2 datamine |"
+            f"`{repoe['changed']}` | {repoe_note} |"
         ),
         (
             f"| `Exiled-Exchange-2` | `{ee2['pinned_sha'][:10]}` | `{ee2['latest_sha'][:10]}` | "
             f"`{ee2['changed']}` | items & trade stats |"
         ),
     ]
+    ggg_tree = report.get("upstreams", {}).get("ggg_skilltree")
+    if isinstance(ggg_tree, dict):
+        ggg_sha = (ggg_tree.get("latest_sha") or "")[:10]
+        ggg_tag = ggg_tree.get("latest_tag") or "main"
+        lines.append(
+            f"| `poe2-skilltree-export` | `{ggg_tree.get('db_tree_version') or 'n/a'}` | "
+            f"`{ggg_sha}` (`{ggg_tag}`) | `{ggg_tree.get('changed', False)}` | "
+            "official GGG passive tree |"
+        )
 
     if report.get("drift_reasons"):
         lines.extend(["", "### Drift Summary"])

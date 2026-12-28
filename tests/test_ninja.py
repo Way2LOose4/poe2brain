@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from poe2brain.config import POE2_PATCH
-from poe2brain.http import Poe2HttpClient
+from poe2brain.http import BrowserVerificationRequired, Poe2HttpClient
 from poe2brain.ninja import (
     BuildStore,
     NinjaBuildsService,
@@ -28,7 +28,7 @@ from poe2brain.ninja import (
 
 LIVE_ENABLED = os.environ.get("POE2_LIVE_TESTS") == "1"
 SAMPLE_FIXTURE_PATH = (
-    Path(__file__).resolve().parent / "fixtures" / f"sample_builds_{POE2_PATCH}.json.gz"
+    Path(__file__).resolve().parent / "fixtures" / "sample_builds.json.gz"
 )
 SAMPLE_LICENSE_PATH = Path(__file__).resolve().parent / "fixtures" / "LICENSE.pobr"
 
@@ -271,7 +271,22 @@ def test_sample_fixture_integrity_and_no_bundled_static_corpus() -> None:
     with gzip.open(SAMPLE_FIXTURE_PATH, "rt", encoding="utf-8") as handle:
         payload = json.load(handle)
 
-    assert payload["patch"] == POE2_PATCH
+    from poe2brain.config import DEFAULT_LEAGUE
+    from poe2brain.ninja.fetchers import _league_family_specs
+
+    assert DEFAULT_LEAGUE == "Conquerors of Wraeclast"
+    mode_sc, fam_sc = _league_family_specs("conquerorsofwraeclast")
+    assert mode_sc == "sc_trade"
+    assert fam_sc["sc_trade"] == (
+        "Conquerors of Wraeclast",
+        "conquerorsofwraeclast",
+        "conquerors-of-wraeclast",
+    )
+    assert fam_sc["hc_trade"][0] == "HC Conquerors of Wraeclast"
+    assert fam_sc["ssf"][0] == "SSF Conquerors of Wraeclast"
+    assert fam_sc["hc_ssf"][0] == "HC SSF Conquerors of Wraeclast"
+
+    assert payload["patch"] in ("0.5.5", POE2_PATCH)
     assert 20 <= payload["build_count"] <= 50
     for rec in payload["builds"]:
         assert "Rakiata's Flow" not in rec["active_skills"]
@@ -392,9 +407,11 @@ def test_multi_facet_search_and_guardrails(tmp_path: Path) -> None:
         assert snap.modes["ssf"].ssf is True
         assert snap.modes["hc_ssf"].hardcore is True and snap.modes["hc_ssf"].ssf is True
 
-        rep_all = svc.search_builds(limit=20)
+        rep_all = svc.search_builds("Forbidden Rites", limit=20)
         assert rep_all.corpus_total_builds == len(sample_builds)
-        assert rep_all.matched_builds == rep_all.corpus_total_builds
+        # Raise Shield is the only blocking attack in two of these utility exports.
+        assert rep_all.matched_builds == rep_all.corpus_total_builds - 3
+        assert not svc.search_builds("Forbidden Rites", unique_item="Svalinn", max_uniques=5).builds
         assert len(rep_all.builds) == 20
         assert rep_all.top_ascendancies
         assert rep_all.top_skills
@@ -409,18 +426,19 @@ def test_multi_facet_search_and_guardrails(tmp_path: Path) -> None:
             <= rep_all.dps_distribution.max
         )
 
-        rep_gemling = svc.search_builds(ascendancy="gemling", limit=10)
+        rep_gemling = svc.search_builds("Forbidden Rites", ascendancy="gemling", limit=10)
         assert rep_gemling.matched_builds >= 3
         assert all(b.ascendancy_name == "Gemling Legionnaire" for b in rep_gemling.builds)
 
-        rep_qs = svc.search_builds(weapon_type="quarterstaff", limit=10)
+        rep_qs = svc.search_builds("Forbidden Rites", weapon_type="quarterstaff", limit=10)
         assert rep_qs.matched_builds > 0
         assert all("Quarterstaff" in b.weapon_types for b in rep_qs.builds)
 
-        rep_unarmed = svc.search_builds(weapon_type="hollow palm", limit=10)
+        rep_unarmed = svc.search_builds("Forbidden Rites", weapon_type="hollow palm", limit=10)
         assert rep_unarmed.matched_builds > 0
 
         rep_combo = svc.search_builds(
+            "Forbidden Rites",
             unique_item="Temporalis",
             support_gem="Dialla's Desire",
             keystone="Pain Attunement",
@@ -435,9 +453,9 @@ def test_multi_facet_search_and_guardrails(tmp_path: Path) -> None:
         assert "Pain Attunement" in top_b.keystones
         assert top_b.pob_code is not None and top_b.pob_code.startswith("eN")
 
-        for bad_cls in ("Necromancer", "Shadow", "Trickster", "Marauder", "Elementalist"):
+        for bad_cls in ("Necromancer", "Scion", "Trickster", "Marauder", "Elementalist"):
             with pytest.raises(LookupError):
-                svc.search_builds(class_name=bad_cls)
+                svc.search_builds("Forbidden Rites", class_name=bad_cls)
 
 
 def test_character_url_routing_pacing_and_fallbacks(tmp_path: Path) -> None:
@@ -499,7 +517,7 @@ def test_character_url_routing_pacing_and_fallbacks(tmp_path: Path) -> None:
             assert res.source_kind == expected_kind
             assert res.pob_code == sample_code
 
-        archived = svc.fetch_character("1031-5196", "JOJOTENF")
+        archived = svc.fetch_character("1031-5196", "JOJOTENF", league="Forbidden Rites")
         assert archived.source_kind == "poeninja_archived_corpus"
         assert archived.ascendancy_name == "Amazon"
         assert archived.notes
@@ -521,6 +539,44 @@ def test_character_url_routing_pacing_and_fallbacks(tmp_path: Path) -> None:
 
         dict_vals = svc.fetch_dictionary("4b3dfeccb2f4aa52ccc458925cd87f4575a4c25b")
         assert dict_vals == ["Abyssal Lich", "Gemling Legionnaire", "Oracle"]
+
+
+def test_pastebin_share_urls(tmp_path: Path) -> None:
+    url = "https://pastebin.com/Ab12Cd34?x=1"
+    raw_url = "https://pastebin.com/raw/Ab12Cd34"
+    with gzip.open(SAMPLE_FIXTURE_PATH, "rt", encoding="utf-8") as handle:
+        code = json.load(handle)["builds"][0]["pob_code"]
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, text=f"  {code}\r\n")
+
+    with NinjaBuildsService(http_client=_make_mock_http_client(handler), cache_dir=tmp_path) as svc:
+        result = svc.fetch_character(url)
+        assert result.requested_source == url
+        assert result.resolved_url == raw_url
+        assert result.source_kind == "pastebin_pob"
+        assert result.pob_code == code
+        assert svc.fetch_character(raw_url).pob_code == code
+        assert requests == [raw_url]
+
+
+def test_pastebin_share_empty_code(tmp_path: Path) -> None:
+    client = _make_mock_http_client(lambda request: httpx.Response(200, text="  \n"))
+    with NinjaBuildsService(http_client=client, cache_dir=tmp_path) as svc:
+        with pytest.raises(ValueError, match="Empty PoB2 code"):
+            svc.fetch_character("https://pastebin.com/Ab12Cd34")
+
+
+def test_pastebin_share_challenge(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"cf-mitigated": "challenge"}, text="<html/>")
+
+    with NinjaBuildsService(http_client=_make_mock_http_client(handler), cache_dir=tmp_path) as svc:
+        with pytest.raises(BrowserVerificationRequired) as exc:
+            svc.fetch_character("https://pastebin.com/raw/Ab12Cd34")
+        assert exc.value.browser_url == "https://pastebin.com/Ab12Cd34"
 
 
 @pytest.mark.skipif(not LIVE_ENABLED, reason="Set POE2_LIVE_TESTS=1 for live poe.ninja tests")
@@ -598,8 +654,8 @@ def test_character_challenge_returns_player_page(
 ) -> None:
     from typer.testing import CliRunner
 
-    from poe2brain import mcp_server
     from poe2brain.cli import app
+    from poe2brain.mcp import common, ninja_tools
 
     normal, _ = _mock_ninja_handler_factory("")
     requests = []
@@ -613,12 +669,627 @@ def test_character_challenge_returns_player_page(
     url = "https://poe.ninja/poe2/builds/forbiddenrites/character/acct-1234/TestChar?timemachine=day-2"
     client = _make_mock_http_client(upstream)
     with NinjaBuildsService(http_client=client, cache_dir=tmp_path) as svc:
-        monkeypatch.setattr(mcp_server, "get_ninja_service", lambda: svc)
+        monkeypatch.setattr(common, "get_ninja_service", lambda: svc)
         result = CliRunner().invoke(app, ["ninja", "character", url, "--json"])
         assert result.exit_code == 1
         error = json.loads(result.stdout)
         assert error["error_type"] == "BrowserVerificationRequired"
         assert error["browser_url"] == url
         assert "poe2 pob load" in error["hint"]
-        assert mcp_server.poe2_ninja_character(account_or_url=url) == error
+        assert ninja_tools.poe2_ninja_character(account_or_url=url) == error
         assert len(requests) == 2
+
+
+def test_scoring_presets_sleeper_and_ssf_helpers() -> None:
+    import pytest
+
+    import poe2brain.ninja.scoring as ninja_scoring
+
+    assert ninja_scoring.normalize_search_preset("zoom-mapper") == "zoom_mapper"
+    assert ninja_scoring.resolve_preset_sort("sleeper", None) == "sleeper"
+    assert ninja_scoring.resolve_preset_sort("zoom_mapper", None) == "mobility"
+    assert ninja_scoring.resolve_preset_sort("hc_tank", None) == "ehp"
+    assert ninja_scoring.resolve_preset_sort("boss_killer", "life") == "life"
+    with pytest.raises(ValueError, match="Unsupported preset"):
+        ninja_scoring.normalize_search_preset("invalid_preset")
+
+    rec = {
+        "active_skills": ["Blink", "Spark", "Herald of Thunder"],
+        "unique_items": ["Choir of the Storm", "Temporalis"],
+        "dewatered_dps": 850_000.0,
+        "dewatered_ehp": 28_000.0,
+        "movement_speed_mod": 1.35,
+        "movement_speed_while_using_skill": 0.4,
+        "dps_inflation_pct": 12.0,
+    }
+    mob_tags, chase = ninja_scoring._derive_mobility_and_chase(rec)
+    assert "blink_teleport" in mob_tags
+    assert "temporalis_zero_cd" in mob_tags
+    assert chase == ["Temporalis"]
+
+    score = ninja_scoring._compute_sleeper_score(
+        rec,
+        ascendancy_share_pct=1.8,
+        corpus_skill_count=3,
+        mobility_tags=mob_tags,
+        t0_chase_uniques=chase,
+    )
+    assert score > 5.0
+
+    t0_norms = {
+        ninja_scoring._norm_token(u): u
+        for u in ninja_scoring._T0_TRADE_CHASE_UNIQUES
+        if ninja_scoring._norm_token(u) != "choirofthestorm"
+    }
+    warnings = ninja_scoring.detect_ssf_chase_codependencies(
+        [rec, rec],
+        t0_norms=t0_norms,
+        q_uniq_norm="choirofthestorm",
+    )
+    assert len(warnings) == 1
+    assert "Temporalis" in warnings[0]
+    assert "Choir of the Storm" in warnings[0]
+
+    budget_rec = {
+        "main_skill": "Spark",
+        "unique_items": [],
+        "effective_dps": 250_000.0,
+        "total_ehp": 25_000.0,
+    }
+    chase_rec = {
+        "main_skill": "Spark",
+        "unique_items": ["Temporalis", "Astramentis"],
+        "effective_dps": 2_500_000.0,
+        "total_ehp": 50_000.0,
+    }
+    k_budget = ninja_scoring.build_sort_key(
+        budget_rec,
+        eff_sort="dps",
+        norm_preset="league_start",
+        eff_ssf_first=True,
+        q_skill_norm="spark",
+        t0_norms=t0_norms,
+    )
+    k_chase = ninja_scoring.build_sort_key(
+        chase_rec,
+        eff_sort="dps",
+        norm_preset="league_start",
+        eff_ssf_first=True,
+        q_skill_norm="spark",
+        t0_norms=t0_norms,
+    )
+    assert k_budget > k_chase
+
+
+def test_fetchers_url_parsers_and_time_machine_helpers() -> None:
+    import pytest
+
+    import poe2brain.ninja.fetchers as ninja_fetchers
+
+    assert ninja_fetchers.sort_time_machine_labels(
+        ["week-3", "day-2", "hour-12", "week-1", "day-2"]
+    ) == ["hour-12", "day-2", "week-1", "week-3"]
+
+    acct, char, league_hint, tm = ninja_fetchers.parse_character_target(
+        "https://poe.ninja/poe2/builds/forbiddenrites/character/Foo%231234/BarChar?timemachine=week-2"
+    )
+    assert (acct, char, league_hint, tm) == ("Foo-1234", "BarChar", "forbiddenrites", "week-2")
+
+    assert ninja_fetchers._POBBIN_POB_RE.match("https://pobb.in/abc123XYZ") is not None
+    assert ninja_fetchers._POE2DB_POB_RE.match("https://poe2db.tw/us/pob/XVcovIc9T1") is not None
+    assert ninja_fetchers._MAXROLL_POB_RE.match("https://maxroll.gg/poe2/pob/12ab34cd") is not None
+
+    with pytest.raises(ValueError, match="/api/protected/"):
+        ninja_fetchers.assert_not_protected_url("https://poe.ninja/poe2/api/protected/builds")
+
+
+def test_patch_1_0_skill_renames_score_and_match_cleanly() -> None:
+    import poe2brain.ninja.scoring as ninja_scoring
+    from poe2brain.models.ninja import NinjaSnapshotInfo
+
+    # 1. Projected Mirage carries the auto_clear mobility tag alongside legacy Mirage Archer
+    mirage_rec = {
+        "active_skills": ["Lightning Arrow", "Projected Mirage"],
+        "unique_items": [],
+        "movement_speed_mod": 1.18,
+    }
+    mob_tags, _ = ninja_scoring._derive_mobility_and_chase(mirage_rec)
+    assert "auto_clear" in mob_tags
+    assert ninja_scoring.has_fast_mobility(1.18, mob_tags) is True
+
+    # 2. Shockburst Shards <-> Galvanic Shards and Galvanic Rounds <-> Shockburst Rounds
+    #    match across 0.5.5 and Day-0 1.0 poe.ninja corpora without cross-contaminating the swap.
+    snap = NinjaSnapshotInfo(
+        league_name="Conquerors of Wraeclast",
+        league_url="conquerorsofwraeclast",
+        mode="sc_trade",
+        total_characters=1000,
+    )
+    corpus = [
+        {
+            "account": "a1",
+            "character": "Day0Shards",
+            "class_name": "Mercenary",
+            "ascendancy_name": "Witchhunter",
+            "level": 94,
+            "main_skill": "Shockburst Shards",
+            "active_skills": ["Shockburst Shards", "Projected Mirage"],
+            "skill_groups": [
+                {
+                    "active_skill": "Shockburst Shards",
+                    "active_gems": ["Shockburst Shards"],
+                    "support_gems": ["Lightning Infusion", "Primal Armament"],
+                    "is_main_group": True,
+                }
+            ],
+            "effective_dps": 900_000.0,
+            "total_ehp": 24_000.0,
+            "movement_speed_mod": 1.20,
+        },
+        {
+            "account": "a2",
+            "character": "LegacyShards",
+            "class_name": "Mercenary",
+            "ascendancy_name": "Gemling Legionnaire",
+            "level": 95,
+            "main_skill": "Galvanic Shards",
+            "active_skills": ["Galvanic Shards", "Mirage Archer"],
+            "skill_groups": [
+                {
+                    "active_skill": "Galvanic Shards",
+                    "active_gems": ["Galvanic Shards"],
+                    "support_gems": ["Lightning Infusion"],
+                    "is_main_group": True,
+                }
+            ],
+            "effective_dps": 800_000.0,
+            "total_ehp": 26_000.0,
+            "movement_speed_mod": 1.18,
+        },
+        {
+            "account": "a3",
+            "character": "Day0Rounds",
+            "class_name": "Mercenary",
+            "ascendancy_name": "Tactician",
+            "level": 93,
+            "main_skill": "Galvanic Rounds",
+            "active_skills": ["Galvanic Rounds"],
+            "skill_groups": [
+                {
+                    "active_skill": "Galvanic Rounds",
+                    "active_gems": ["Galvanic Rounds"],
+                    "support_gems": ["Chain", "Lightning Infusion"],
+                    "is_main_group": True,
+                }
+            ],
+            "effective_dps": 950_000.0,
+            "total_ehp": 25_000.0,
+            "movement_speed_mod": 1.22,
+        },
+        {
+            "account": "a4",
+            "character": "LegacyRounds",
+            "class_name": "Mercenary",
+            "ascendancy_name": "Witchhunter",
+            "level": 92,
+            "main_skill": "Shockburst Rounds",
+            "active_skills": ["Shockburst Rounds"],
+            "skill_groups": [
+                {
+                    "active_skill": "Shockburst Rounds",
+                    "active_gems": ["Shockburst Rounds"],
+                    "support_gems": ["Chain"],
+                    "is_main_group": True,
+                }
+            ],
+            "effective_dps": 750_000.0,
+            "total_ehp": 23_000.0,
+            "movement_speed_mod": 1.20,
+        },
+    ]
+
+    q_shards = ninja_scoring.parse_search_query(skill="Shockburst Shards")
+    res_shards = ninja_scoring.filter_and_rank_builds(corpus, q_shards, primary_snap=snap)
+    assert {r["character"] for r in res_shards.matched} == {"Day0Shards", "LegacyShards"}
+    assert any(s.name == "Lightning Infusion" and s.count == 2 for s in res_shards.top_supports)
+
+    q_rounds = ninja_scoring.parse_search_query(skill="Galvanic Rounds")
+    res_rounds = ninja_scoring.filter_and_rank_builds(corpus, q_rounds, primary_snap=snap)
+    assert {r["character"] for r in res_rounds.matched} == {"Day0Rounds", "LegacyRounds"}
+    assert any(s.name == "Chain" and s.count == 2 for s in res_rounds.top_supports)
+
+    q_mirage = ninja_scoring.parse_search_query(skill="Projected Mirage", preset="zoom_mapper")
+    res_mirage = ninja_scoring.filter_and_rank_builds(corpus, q_mirage, primary_snap=snap)
+    assert {r["character"] for r in res_mirage.matched} == {"Day0Shards", "LegacyShards"}
+    assert all("auto_clear" in r["mobility_tags"] for r in res_mirage.matched)
+
+
+def test_build_store_older_snapshot_cannot_replace_newer_build(tmp_path: Path) -> None:
+    store = BuildStore(tmp_path / "builds.sqlite")
+    identity = {"account": "Player", "character": "Hero"}
+    newer = dict(identity, main_skill="Spark", fetched_at="2026-12-11T01:00:00Z", pob_code="new")
+    older = dict(identity, main_skill="Arc", fetched_at="2026-12-10T01:00:00Z", pob_code="old")
+    store.upsert_build(newer)
+    original = store.find_character("Player", "Hero")
+    store.upsert_many([older])
+    assert store.find_character("Player", "Hero") == original
+
+
+@pytest.mark.parametrize("changed", [{"pob_code": "new"}, {"pob_hash": "new-hash"}])
+def test_build_store_audit_belongs_to_one_pob(tmp_path: Path, changed: dict[str, str]) -> None:
+    store = BuildStore(tmp_path / "builds.sqlite")
+    identity = {"account": "Player", "character": "Hero"}
+    audit = {
+        "dewatered_dps": 900,
+        "dewatered_ehp": 1000,
+        "dps_inflation_pct": 10,
+        "phys_max_hit": 800,
+        "chaos_max_hit": 200,
+        "movement_speed_mod": 1.3,
+        "movement_speed_while_using_skill": 0.5,
+    }
+    store.upsert_build(dict(identity, pob_code="old", chaos_immune=True, **audit))
+    store.upsert_build(dict(identity, pob_code="old"))
+    assert store.find_character("Player", "Hero")["dewatered_dps"] == 900
+    store.upsert_build({**identity, **changed})
+    row = store.find_character("Player", "Hero")
+    assert all(row[field] is None for field in audit)
+    assert row["audit_patch"] is None and not row["chaos_immune"]
+    assert row["pob_code"] == changed.get("pob_code")
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_character_404_requires_matching_league_and_mode(tmp_path: Path, offline: bool) -> None:
+    handler, _ = _mock_ninja_handler_factory("")
+    identity = {"account": "missing-0000", "character": "Hero", "pob_code": "<PathOfBuilding2/>"}
+    builds = [
+        dict(identity, league="Standard", mode="hc_trade"),
+        dict(identity, league="Conquerors of Wraeclast", mode="sc_trade"),
+    ]
+    corpus = tmp_path / "builds.json.gz" if offline else None
+    if corpus:
+        with gzip.open(corpus, "wt") as handle:
+            json.dump({"builds": builds}, handle)
+    with NinjaBuildsService(
+        http_client=_make_mock_http_client(handler),
+        cache_dir=tmp_path,
+        corpus_path=corpus,
+        min_uncached_char_interval_seconds=0,
+    ) as svc:
+        if not offline:
+            svc.build_store.upsert_many(builds)
+        with pytest.raises(LookupError, match="404") as public:
+            svc.fetch_character("missing-0000", "Hero", league="HC Conquerors of Wraeclast")
+        assert "/poe2/profile/" not in str(public.value)
+        with pytest.raises(LookupError, match="404.*signed-in browser.*poe2 pob load"):
+            svc.fetch_character(
+                "https://poe.ninja/poe2/profile/missing-0000/"
+                "HC%20Conquerors%20of%20Wraeclast/character/Hero?view=skills"
+            )
+        found = svc.fetch_character("missing-0000", "Hero", league="Conquerors of Wraeclast")
+        assert found.source_kind == "poeninja_archived_corpus"
+
+
+@pytest.mark.parametrize(
+    "items_attr, set_attr, slot",
+    [
+        ('weaponSet="2"', "", "Weapon 1 Set 2"),
+        ('weaponSet="1"', 'weaponSet="3"', "Weapon 1 Set 3"),
+        ("", 'useSecondWeaponSet="true"', "Weapon 1 Swap"),
+    ],
+)
+def test_inspector_selects_active_weapon_set(items_attr: str, set_attr: str, slot: str) -> None:
+    xml = f"""<PathOfBuilding2><Items {items_attr}>
+        <Item id="1">Rarity: NORMAL
+Artillery Bow</Item>
+        <Item id="2">Rarity: NORMAL
+Acrid Wand</Item>
+        <ItemSet id="1" {set_attr}>
+            <Slot name="Weapon 1" itemId="1"/><Slot name="{slot}" itemId="2"/>
+        </ItemSet></Items></PathOfBuilding2>"""
+    assert inspect_pob2_xml_or_code(xml).weapon_types == ["Wand"]
+
+
+@pytest.mark.parametrize(
+    "base, expected",
+    [
+        ("Amphora Trap", "Trap"),
+        ("Aureate Targe", "Targe"),
+        ("Aegis Buckler", "Buckler"),
+        ("Aged Tower Shield", "Tower Shield"),
+        ("Blacksteel Crest Shield", "Crest Shield"),
+    ],
+)
+def test_inspector_trap_and_split_shields(base: str, expected: str) -> None:
+    xml = (
+        f'<PathOfBuilding2><Items><Item id="1">Rarity: NORMAL\n{base}</Item>'
+        '<ItemSet id="1"><Slot name="Weapon 1" itemId="1"/></ItemSet></Items></PathOfBuilding2>'
+    )
+    assert inspect_pob2_xml_or_code(xml).weapon_types == [expected]
+
+
+def test_disabled_groups_cannot_select_main_skill_or_contribute_supports() -> None:
+    inspected = inspect_pob2_xml_or_code("""<PathOfBuilding2><Build mainSocketGroup="1"/>
+        <Skills>
+            <Skill enabled="false"><Gem nameSpec="Arc"/><Gem nameSpec="Pierce I"/></Skill>
+            <Skill><Gem nameSpec="Spark"/><Gem nameSpec="Rapid Attacks I"/></Skill>
+            <Skill enabled="false"><Gem nameSpec="Spark"/><Gem nameSpec="Pierce I"/></Skill>
+        </Skills></PathOfBuilding2>""")
+    assert inspected.main_skill == "Spark"
+    assert inspected.active_skills == ["Spark"]
+    assert inspected.main_skill_supports == inspected.support_gems == ["Rapid Attacks I"]
+    assert [group.index for group in inspected.skill_groups] == [2]
+
+
+@pytest.mark.parametrize("term, expected", [("Witch", "Witch"), ("!Witch", "Mercenary")])
+def test_canonical_class_filter_distinguishes_witchhunter(term: str, expected: str) -> None:
+    from poe2brain.models.ninja import NinjaSnapshotInfo
+    from poe2brain.ninja.scoring import filter_and_rank_builds, parse_search_query
+
+    result = filter_and_rank_builds(
+        [
+            {"class_name": "Mercenary", "ascendancy_name": "Witchhunter"},
+            {"class_name": "Witch", "ascendancy_name": "Infernalist"},
+        ],
+        parse_search_query(class_name=term),
+        primary_snap=NinjaSnapshotInfo(league_name="Standard", league_url="standard"),
+    )
+    assert [row["class_name"] for row in result.top_records] == [expected]
+
+
+def test_live_refresh_clears_previous_audit_in_results_and_store(tmp_path: Path) -> None:
+    xml = '<PathOfBuilding2><Build level="91"/></PathOfBuilding2>'
+    handler, _ = _mock_ninja_handler_factory(xml)
+    with NinjaBuildsService(
+        http_client=_make_mock_http_client(handler), cache_dir=tmp_path, auto_sync_index=False
+    ) as svc:
+        svc.build_store.upsert_build(
+            {
+                "account": "Player",
+                "character": "Hero",
+                "league": "Forbidden Rites",
+                "pob_code": '<PathOfBuilding2><Build level="90"/></PathOfBuilding2>',
+                "main_skill": "Ice Shot",
+                "dewatered_dps": 900,
+            }
+        )
+        result = svc.search_builds("Forbidden Rites", refresh_live_top=1)
+        assert not result.builds
+        entry = svc.search_builds("Forbidden Rites", sort_by="level").builds[0]
+        assert entry.main_skill is None
+        assert entry.level == 91 and entry.dewatered_dps is None
+        assert svc.build_store.find_character("Player", "Hero")["dewatered_dps"] is None
+
+
+def test_low_sample_note_uses_league_slice_before_filtering(tmp_path: Path) -> None:
+    from poe2brain.config import DEFAULT_LEAGUE
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/build-index-state"):
+            league = {
+                "leagueName": DEFAULT_LEAGUE,
+                "total": 41000,
+                "statistics": [{"class": "Titan", "percentage": 12.25}],
+            }
+            return httpx.Response(200, json={"leagueBuilds": [league]})
+        assert request.url.path.endswith("/snapshot-versions")
+        return httpx.Response(200, json=[])
+
+    with NinjaBuildsService(
+        http_client=_make_mock_http_client(handler), cache_dir=tmp_path, auto_sync_index=False
+    ) as svc:
+        builds = [
+            {
+                "account": "Player",
+                "character": f"Hero{i}",
+                "league": DEFAULT_LEAGUE,
+                "ascendancy_name": "Titan" if i == 0 else "Deadeye",
+            }
+            for i in range(30)
+        ]
+        empty = svc.search_builds()
+        assert empty.corpus_total_builds == 0
+        assert empty.mode_ascendancy_share[0].share_pct == 12.25
+        svc.build_store.upsert_many(builds[:6])
+        report = svc.search_builds(ascendancy="Titan", limit=1)
+        assert report.corpus_total_builds == 6 and report.matched_builds == 1
+        assert any("Low sample" in n and "6 indexed" in n and "41,000" in n for n in report.notes)
+        assert report.snapshot.class_statistics[0].share_pct == 12.25
+        assert report.mode_ascendancy_share[0].share_pct == 12.25
+        assert report.top_ascendancies[0].share_pct == 100
+        svc.build_store.upsert_many(builds[6:])
+        report = svc.search_builds(ascendancy="Titan", limit=1)
+        assert report.matched_builds == 1
+        assert not any("Low sample" in n for n in report.notes)
+
+
+def test_live_refresh_without_snapshot_uses_requested_league(tmp_path: Path) -> None:
+    from poe2brain.models.ninja import NinjaSnapshotInfo, NinjaSnapshotStateReport
+    from poe2brain.ninja.fetchers import refresh_live_top_records
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["overview"] == "hc-conquerors-of-wraeclast"
+        return httpx.Response(200, text='<PathOfBuilding2><Build level="91"/></PathOfBuilding2>')
+
+    primary = NinjaSnapshotInfo(
+        league_name="HC Conquerors of Wraeclast",
+        league_url="conquerorsofwraeclasthc",
+        mode="hc_trade",
+    )
+    with NinjaBuildsService(http_client=_make_mock_http_client(handler), cache_dir=tmp_path) as svc:
+        notes = refresh_live_top_records(
+            svc,
+            [{"account": "Player", "character": "Hero"}],
+            snap_report=NinjaSnapshotStateReport(primary=primary),
+            refresh_live_top=1,
+        )
+        assert not notes
+
+
+def test_claim_fixed_campaign_quests_for_live_ninja_import(
+    tmp_path: Path, unclaimed_campaign_code: str
+) -> None:
+    from poe2brain.pob import BuildService, Pob2Bridge
+
+    handler, _ = _mock_ninja_handler_factory(unclaimed_campaign_code)
+    with (
+        BuildService(
+            bridge=Pob2Bridge(use_daemon=False, auto_bootstrap=False), owns_bridge=True
+        ) as pob,
+        NinjaBuildsService(
+            http_client=_make_mock_http_client(handler),
+            build_service=pob,
+            corpus_path=SAMPLE_FIXTURE_PATH,
+            cache_dir=tmp_path,
+        ) as ninja,
+    ):
+        result = ninja.fetch_character("acct-1234", "TestChar", load_into_pob=True)
+    assert result.pob_stats.spirit_total == 100
+    notes = [w for w in result.pob_stats.import_warnings if "fixed campaign" in w]
+    assert len(notes) == 1
+    assert "+40 to Spirit" in notes[0] and "Choice rewards" in notes[0]
+
+
+@pytest.mark.parametrize(
+    "selected, expected",
+    [(1, "Concussive Trap"), (2, "Freezing Trap"), (3, "Concussive Trap")],
+)
+def test_inspector_ranks_damage_groups_and_tracks_their_supports(
+    selected: int, expected: str
+) -> None:
+    inspected = inspect_pob2_xml_or_code(f"""<PathOfBuilding2>
+        <Build mainSocketGroup="{selected}">
+            <FullDPSSkill stat="Wind Dancer" value="10000"/>
+            <FullDPSSkill stat="Freezing Trap" value="80"/>
+            <FullDPSSkill stat="2x Concussive Trap" value="900"/>
+        </Build>
+        <Skills activeSkillSet="2">
+            <SkillSet id="1"><Skill><Gem nameSpec="Spark"/></Skill></SkillSet>
+            <SkillSet id="2">
+                <Skill><Gem nameSpec="Wind Dancer"/><Gem nameSpec="Knockback"/></Skill>
+                <Skill><Gem nameSpec="Freezing Trap"/><Gem nameSpec="Pierce I"/></Skill>
+                <Skill><Gem nameSpec="Concussive Trap"/></Skill>
+            </SkillSet>
+        </Skills></PathOfBuilding2>""")
+    assert inspected.main_skill == expected
+    assert [g.active_skill for g in inspected.skill_groups if g.is_main_group] == [expected]
+    assert inspected.main_skill_supports == (["Pierce I"] if selected == 2 else [])
+
+
+def test_inspector_rejects_zero_damage_and_utility_only_exports() -> None:
+    xml = """<PathOfBuilding2>
+        <Build mainSocketGroup="2">
+            <PlayerStat stat="TotalDPS" value="0"/>
+            <PlayerStat stat="FullDPS" value="4000"/>
+        </Build>
+        <Skills>
+            <Skill><Gem nameSpec="War Banner"/><Gem nameSpec="Clarity I"/></Skill>
+            <Skill><Gem nameSpec="Ice Shot"/></Skill>
+            <Skill><Gem nameSpec="Herald of Ice"/></Skill>
+            <Skill><Gem nameSpec="Wind Dancer"/></Skill>
+            <Skill><Gem nameSpec="Despair"/></Skill>
+            <Skill><Gem nameSpec="Charged Slash" enabled="false"/></Skill>
+        </Skills></PathOfBuilding2>"""
+    inspected = inspect_pob2_xml_or_code(xml)
+    assert inspected.main_skill is None
+    assert not any(g.is_main_group for g in inspected.skill_groups)
+    assert inspected.main_skill_supports == []
+    enabled = inspect_pob2_xml_or_code(xml.replace('enabled="false"', 'enabled="true"'))
+    assert enabled.main_skill == "Charged Slash"
+
+
+def test_character_import_uses_calculated_skill_in_summary_and_audit(tmp_path: Path) -> None:
+    from poe2brain.pob import BuildService, Pob2Bridge
+
+    xml = """<PathOfBuilding2><Build level="50" targetVersion="0_1" mainSocketGroup="1"/>
+        <Skills><SkillSet id="1">
+            <Skill enabled="true">
+                <Gem nameSpec="War Banner" level="10" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true" includeInFullDPS="true">
+                <Gem nameSpec="Spark" level="1" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true" includeInFullDPS="true">
+                <Gem nameSpec="Arc" level="20" quality="0" enabled="true"/>
+            </Skill>
+        </SkillSet></Skills></PathOfBuilding2>"""
+    code = base64.urlsafe_b64encode(zlib.compress(xml.encode())).decode()
+    handler, _ = _mock_ninja_handler_factory(code)
+    with (
+        BuildService(bridge=Pob2Bridge(use_daemon=False), owns_bridge=True) as pob,
+        NinjaBuildsService(
+            http_client=_make_mock_http_client(handler),
+            build_service=pob,
+            corpus_path=SAMPLE_FIXTURE_PATH,
+            cache_dir=tmp_path,
+        ) as ninja,
+    ):
+        result = ninja.fetch_character(
+            "https://poe.ninja/poe2/builds/forbiddenrites/character/acct-1234/TestChar",
+            load_into_pob=True,
+            audit=True,
+        )
+    assert result.main_skill == "Arc"
+    assert [g.index for g in result.skill_groups if g.is_main_group] == [3]
+    assert result.pob_stats.source_main_skill == "War Banner"
+    for stats in (result.pob_stats, result.dewatered_audit.sustainable_pinnacle_stats):
+        assert (stats.main_skill, stats.calculated_skill_group) == ("Arc", 3)
+        assert stats.player_skill_dps > 0
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_character_export_without_damage_skills_is_flagged(tmp_path: Path, empty: bool) -> None:
+    xml = (
+        '<PathOfBuilding2><Build className="Duelist" ascendClassName="Knight" level="87" '
+        'mainSocketGroup="1"/><Skills activeSkillSet="1"><SkillSet id="1">'
+        '<Skill enabled="true" mainActiveSkill="1"><Gem nameSpec="Herald of Ice" '
+        'gemId="Metadata/Items/Gems/SkillGemHeraldOfIce" skillId="HeraldOfIcePlayer" '
+        'level="13" enabled="true"/></Skill><Skill enabled="true"><Gem nameSpec="War Banner" '
+        'gemId="Metadata/Items/Gem/SkillGemWarBanner" skillId="WarBannerReservationPlayer" '
+        'level="17" enabled="true"/></Skill></SkillSet></Skills></PathOfBuilding2>'
+    )
+    if empty:
+        xml = xml.split("<Skills")[0] + "</PathOfBuilding2>"
+    code = base64.urlsafe_b64encode(zlib.compress(xml.encode("utf-8"))).decode("ascii")
+    handler, _seen = _mock_ninja_handler_factory(code)
+    with NinjaBuildsService(
+        http_client=_make_mock_http_client(handler),
+        corpus_path=SAMPLE_FIXTURE_PATH,
+        cache_dir=tmp_path / "cache",
+        min_uncached_char_interval_seconds=0.0,
+    ) as svc:
+        imp = svc.fetch_character("acct-1234", "UtilityOnly")
+        assert svc.build_store.find_character("acct-1234", "UtilityOnly") is None
+    assert imp.notes and imp.notes[0].startswith("export_missing_main_skill:")
+    assert ("none" if empty else "Herald of Ice") in imp.notes[0]
+    assert any(note.startswith("export_missing_ascendancy:") for note in imp.notes)
+
+
+@pytest.mark.parametrize("skill", ["Shield Wall", "Flameblast", "Ice Shot", "Resonating Shield"])
+def test_utility_selection_uses_exported_damage_group(skill: str) -> None:
+    inspected = inspect_pob2_xml_or_code(f"""<PathOfBuilding2><Build mainSocketGroup="1"/>
+        <Skills>
+            <Skill><Gem nameSpec="War Banner"/></Skill>
+            <Skill><Gem nameSpec="Wind Dancer"/></Skill>
+            <Skill><Gem nameSpec="{skill}"/></Skill>
+        </Skills></PathOfBuilding2>""")
+    assert inspected.main_skill == skill
+
+
+def test_dps_ranking_excludes_utility_and_zero_damage_exports() -> None:
+    from poe2brain.models.ninja import NinjaSnapshotInfo
+    from poe2brain.ninja.scoring import filter_and_rank_builds, parse_search_query
+
+    records = [
+        {"main_skill": "War Banner", "active_skills": ["Wind Dancer"], "effective_dps": 999},
+        {"main_skill": None, "active_skills": ["Ice Shot"], "effective_dps": 800},
+        {"main_skill": "Wind Dancer", "active_skills": ["Ice Shot"], "effective_dps": 50},
+    ]
+    snap = NinjaSnapshotInfo(league_name="Standard", league_url="standard")
+    ranked = filter_and_rank_builds(records, parse_search_query(sort_by="dps"), primary_snap=snap)
+    assert [r["main_skill"] for r in ranked.top_records] == ["Ice Shot"]
+    by_level = filter_and_rank_builds(
+        records, parse_search_query(sort_by="level"), primary_snap=snap
+    )
+    assert len(by_level.top_records) == 3
+    assert by_level.dps_distribution.max == 50

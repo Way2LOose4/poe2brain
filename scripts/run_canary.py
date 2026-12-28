@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpx
+
 from poe2brain.config import (
     CN_REPO_URL,
     CN_VERSION_MANIFEST_URL,
@@ -33,6 +35,22 @@ from poe2brain.filters.neversink import NEVERSINK_RAW_BASE_URL, STRICTNESS_TO_NE
 from poe2brain.http import Poe2HttpClient
 from poe2brain.models.filters import StrictnessTier
 from poe2brain.setup_tools import CN_GITHUB_MIRRORS
+
+_PERMANENT_LEAGUE_NAMES: frozenset[str] = frozenset(
+    {
+        "standard",
+        "hardcore",
+        "ssf standard",
+        "ssf hardcore",
+        "hc standard",
+        "hc ssf standard",
+        "hardcore ssf",
+    }
+)
+
+
+def _is_permanent_league(league_name: str) -> bool:
+    return " ".join(league_name.strip().lower().split()) in _PERMANENT_LEAGUE_NAMES
 
 
 @dataclass(slots=True)
@@ -102,8 +120,14 @@ def run_canary_checks(
             lines = ex_data.get("lines") if isinstance(ex_data, dict) else None
             core = ex_data.get("core") if isinstance(ex_data, dict) else None
             rates = core.get("rates") if isinstance(core, dict) else {}
-            if not isinstance(lines, list) or len(lines) < 5 or not rates:
-                raise ValueError(f"Malformed exchange payload (lines={len(lines or [])})")
+            if not isinstance(lines, list):
+                raise ValueError("Malformed exchange payload (missing lines list)")
+            if not lines:
+                raise ValueError(f"Empty Currency lines for league {detected_league!r}")
+            if not isinstance(rates, dict) or not rates:
+                raise ValueError("Malformed exchange payload (missing core.rates)")
+            if len(lines) < 5:
+                raise ValueError(f"Only {len(lines)} Currency lines for league {detected_league!r}")
             results.append(
                 CanaryCheckResult(
                     name="poe.ninja exchange overview (Currency)",
@@ -125,30 +149,39 @@ def run_canary_checks(
                 )
             )
 
+        stash_type = "UniqueWeapons"
+        stash_check = f"poe.ninja stash item overview ({stash_type})"
         try:
             item_data, ms = _timed(
                 lambda: client.get_json(
                     f"{POENINJA_POE2_BASE_URL}/economy/stash/current/item/overview",
-                    params={"league": detected_league, "type": "UniqueJewels"},
+                    params={"league": detected_league, "type": stash_type},
                 )
             )
             lines = item_data.get("lines") if isinstance(item_data, dict) else None
-            if not isinstance(lines, list) or not lines:
-                raise ValueError("Empty UniqueJewels lines")
+            if not isinstance(lines, list):
+                raise ValueError(f"Malformed {stash_type} payload (missing lines list)")
+            if not lines and not _is_permanent_league(detected_league):
+                raise ValueError(f"Empty {stash_type} lines for active league {detected_league!r}")
+            detail = (
+                f"{len(lines)} priced items"
+                if lines
+                else f"0 lines (inter-league permanent {detected_league!r}; HTTP 200 schema ok)"
+            )
             results.append(
                 CanaryCheckResult(
-                    name="poe.ninja stash item overview (UniqueJewels)",
+                    name=stash_check,
                     required=True,
                     ok=True,
                     latency_ms=ms,
                     status_code=200,
-                    detail=f"{len(lines)} priced unique jewels",
+                    detail=detail,
                 )
             )
         except Exception as exc:
             results.append(
                 CanaryCheckResult(
-                    name="poe.ninja stash item overview (UniqueJewels)",
+                    name=stash_check,
                     required=True,
                     ok=False,
                     latency_ms=0.0,
@@ -176,13 +209,21 @@ def run_canary_checks(
                 )
             )
         except Exception as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            detail = f"{type(exc).__name__}: {exc}"
+            if status == 400:
+                detail = (
+                    f"HTTP 400 for {detected_league!r}. Check league availability on poe2scout "
+                    "during launch before changing the league name."
+                )
             results.append(
                 CanaryCheckResult(
                     name="poe2scout ReferenceCurrencies",
                     required=True,
                     ok=False,
                     latency_ms=0.0,
-                    detail=f"{type(exc).__name__}: {exc}",
+                    status_code=status,
+                    detail=detail,
                 )
             )
 

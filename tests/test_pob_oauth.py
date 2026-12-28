@@ -9,10 +9,10 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from poe2brain import mcp_server
 from poe2brain.cli import app
 from poe2brain.config import get_pob2_dir, get_pob_slot_snapshot_path
 from poe2brain.http import Poe2HttpClient
+from poe2brain.mcp import common
 from poe2brain.pob import BuildService, Pob2Bridge
 from poe2brain.pob.oauth import GggOAuthClient, GggOAuthError, OAuthTokenSet
 
@@ -144,7 +144,7 @@ def test_cli_imports_account_gear_and_preserves_slot_on_native_failure(
     with BuildService(
         bridge=Pob2Bridge(pob2_dir=pob2_dir, use_daemon=False), owns_bridge=True
     ) as svc:
-        monkeypatch.setattr(mcp_server, "get_build_service", lambda: svc)
+        monkeypatch.setattr(common, "get_build_service", lambda: svc)
         args = ["pob", "import-character", "Éclat", "--slot", "account", "--json"]
         runner = CliRunner()
         result = runner.invoke(app, args)
@@ -157,6 +157,8 @@ def test_cli_imports_account_gear_and_preserves_slot_on_native_failure(
         )
         assert stats["main_skill"] == "Spark"
         summary = svc.inspect_build("account", include_item_raw=True)
+        assert not any(q["selected"] for q in summary["config"]["questRewards"])
+        assert not any("fixed campaign" in w for w in stats["import_warnings"])
         assert summary["skills"]["socketGroups"][0]["gems"][0]["level"] == 18
         ring = next(item for item in summary["items"] if item["slot"] == "Ring 1")
         assert (ring["title"], ring["baseName"]) == ("Dusk Coil", "Ruby Ring")
@@ -172,6 +174,7 @@ def test_cli_imports_account_gear_and_preserves_slot_on_native_failure(
         assert svc.inspect_build("account", include_item_raw=True) == summary
         assert get_pob_slot_snapshot_path("account").read_bytes() == snapshot
 
+        passives = character["passives"]
         for section in ("passives", "equipment", "skills", "league"):
             del character[section]
         fresh = runner.invoke(app, args)
@@ -188,6 +191,15 @@ def test_cli_imports_account_gear_and_preserves_slot_on_native_failure(
         )
         assert not svc.inspect_build("account")["items"]
         assert svc.undo("account") == summary["stats"]
+
+        saved = svc.load_build(snapshot.decode(), slot="reloaded")
+        assert saved == summary["stats"]
+        character["level"] = 84
+        character["passives"] = {**passives, "quest_stats": ["+30 to Spirit"]}
+        with_reward = svc.import_ggg_character_json(json.dumps(character), slot="account")
+        assert with_reward.spirit_total == 30
+        rewards = svc.inspect_build("account")["config"]["questRewards"]
+        assert sum(q["selected"] for q in rewards) == 1
 
 
 def test_resumable_pkce_flow_permissions_client_id_refresh_and_cxapi(

@@ -28,6 +28,7 @@ from poe2brain.knowledge.meta import AscendancyDetail, MetaService
 from poe2brain.knowledge.tree import (
     PassiveTree,
     discover_latest_tree_version,
+    resolve_tree_source,
 )
 from poe2brain.models.builds import BuildStats
 from poe2brain.models.common import Poe2Model
@@ -121,9 +122,31 @@ class Day0ProbeSuiteReport(Poe2Model):
     probes: list[AscendancyTemplateProbe] = Field(default_factory=list)
 
 
+_POB2_BASE_NAME_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.M)
+
+
+def _load_pob2_known_base_names() -> frozenset[str]:
+    """Return base item names recognized by local PoB2 Data/Bases/*.lua (empty if unavailable)."""
+    from poe2brain.config import get_pob2_paths
+
+    bases_dir = get_pob2_paths().src_dir / "Data" / "Bases"
+    if not bases_dir.is_dir():
+        return frozenset()
+    names: set[str] = set()
+    for lua_file in bases_dir.glob("*.lua"):
+        try:
+            text = lua_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        names.update(_POB2_BASE_NAME_RE.findall(text))
+    return frozenset(names)
+
+
 def _pick_live_bases(db_path: Path | None = None) -> dict[str, str]:
     """Dynamically pick high-level live PoE2 base item names from SQLite."""
-    con = sqlite3.connect(db_path or get_gamedata_db_path())
+    target = db_path or get_gamedata_db_path()
+    pob2_names = _load_pob2_known_base_names()
+    con = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
     try:
         def pick(item_class: str, tag: str | None = None) -> str:
             rows = con.execute(
@@ -140,12 +163,22 @@ def _pick_live_bases(db_path: Path | None = None) -> dict[str, str]:
             ).fetchall()
             if not rows:
                 return item_class
+            preferred_rows = (
+                [r for r in rows if str(r[0]) in pob2_names] if pob2_names else rows
+            ) or rows
             if tag is not None:
-                for nm, tj in rows:
+                for nm, tj in preferred_rows:
                     tags = json.loads(tj or "[]")
                     if tag in tags:
                         return str(nm)
-            return str(rows[0][0])
+            return str(preferred_rows[0][0])
+
+        def pick_first(classes: tuple[str, ...], tag: str | None = None) -> str:
+            for item_class in classes:
+                chosen = pick(item_class, tag)
+                if chosen != item_class:
+                    return chosen
+            return classes[-1]
 
         return {
             "wand": "Attuned Wand"
@@ -168,9 +201,9 @@ def _pick_live_bases(db_path: Path | None = None) -> dict[str, str]:
             "arm_gloves": pick("Gloves", "str_armour"),
             "arm_boots": pick("Boots", "str_armour"),
             "bow": pick("Bow"),
-            "warstaff": pick("Warstaff"),
+            "warstaff": pick_first(("Quarterstaff", "Warstaff")),
             "mace1h": pick("One Hand Mace"),
-            "shield": pick("Shield", "str_armour"),
+            "shield": pick_first(("Tower Shield", "Crest Shield", "Targe", "Shield"), "str_armour"),
             "amulet": pick("Amulet"),
             "ring": pick("Ring"),
             "belt": pick("Belt"),
@@ -190,6 +223,7 @@ def _template_items_and_skill(
     """Return (skill_name, [(item_id, slot_name, raw_item_text), ...], enable_rune_slots)."""
     if template == "caster_es_crit":
         skill = skill_override or "Comet"
+        glove_crit_line = "35% increased Critical Hit Chance"
         items = [
             (
                 1,
@@ -227,8 +261,8 @@ def _template_items_and_skill(
                 5,
                 "Gloves",
                 f"Rarity: RARE\nDay0 ES Gloves\n{bases['es_gloves']}\nImplicits: 0\n"
-                "+100 to maximum Energy Shield\n80% increased Energy Shield\n"
-                "+70 to maximum Life\n+30% to Critical Damage Bonus\n"
+                f"+100 to maximum Energy Shield\n80% increased Energy Shield\n"
+                f"+70 to maximum Life\n{glove_crit_line}\n"
                 "+30% to Lightning Resistance",
             ),
             (
@@ -274,13 +308,14 @@ def _template_items_and_skill(
     if template == "attack_eva_crit":
         skill = skill_override or ("Ice Shot" if use_bow else "Ice Strike")
         weapon_base = bases["bow"] if use_bow else bases["warstaff"]
+        weapon_crit_line = "60% increased Critical Hit Chance"
         items = [
             (
                 1,
                 "Weapon 1",
                 f"Rarity: RARE\nDay0 Weapon\n{weapon_base}\nImplicits: 0\n"
                 "Adds 45 to 85 Physical Damage\n140% increased Physical Damage\n"
-                "+350 to Accuracy Rating\n+3% to Critical Hit Chance\n"
+                f"+350 to Accuracy Rating\n{weapon_crit_line}\n"
                 "+35% to Critical Damage Bonus\n20% increased Attack Speed",
             ),
             (
@@ -529,9 +564,16 @@ def _auto_select_templates(
         re.search(r"\b(?:block|armour|slam|warcry|totem|heavy stun|mace)\b", all_text)
     )
 
-    # Attribute-driven primary template (version-agnostic: works for any class!)
+    # Attribute-driven template selection (version-agnostic; never hardcodes `has_alt_q` to `Arc`)
     if has_alt_q:
-        return [("caster_es_crit", False, False, "Arc")]
+        primary_use_proj = has_bow_proj or (
+            detail.base_str >= detail.base_int and detail.base_dex >= detail.base_int
+        )
+        return [
+            ("attack_eva_crit", primary_use_proj, has_normal_chest, None),
+            ("caster_es_crit", False, False, None),
+            ("melee_armour_block", False, has_normal_chest, None),
+        ]
     if detail.base_int >= detail.base_str and detail.base_int >= detail.base_dex:
         if detail.base_dex >= detail.base_int:
             return [("attack_eva_crit", False, False, None)]
@@ -540,11 +582,23 @@ def _auto_select_templates(
         return [("melee_armour_block", False, has_normal_chest, None)]
     if has_block_arm and not has_bow_proj and not has_spell:
         return [("melee_armour_block", False, has_normal_chest, None)]
-    return [("attack_eva_crit", has_bow_proj, False, None)]
+    use_proj = has_bow_proj or (
+        detail.base_str == detail.base_dex and detail.base_str > detail.base_int
+    )
+    return [("attack_eva_crit", use_proj, False, None)]
 
 
 def _safe_ratio(num: float, den: float) -> float:
     return round(num / den, 3) if den > 1e-6 else 1.0
+
+
+def _default_pob2_meta_service() -> MetaService:
+    """Create a MetaService pinned to local PoB2 TreeData so probes match the LuaJIT engine."""
+    try:
+        _, tree_path = resolve_tree_source()
+        return MetaService(tree_path=tree_path)
+    except FileNotFoundError:
+        return MetaService()
 
 
 def probe_ascendancy_day0(
@@ -560,7 +614,7 @@ def probe_ascendancy_day0(
     slot: str = "_day0_probe",
 ) -> AscendancyTemplateProbe:
     """Run geared L90 per-notable + exact branch-and-bound 8-pt PoB2 probes for one ascendancy."""
-    ms = meta_service or MetaService()
+    ms = meta_service or _default_pob2_meta_service()
     bs = build_service or BuildService()
     if tree is not None:
         active_tree = tree
@@ -584,10 +638,13 @@ def probe_ascendancy_day0(
     auto_choices = _auto_select_templates(detail)
     tpl_kind, use_bow, normal_chest, skill_ovr = auto_choices[0]
     if template_override != "auto":
-        tpl_kind = template_override
-        joined_stats = " ".join(s for n in detail.notables for s in n.stats).lower()
-        has_alt = "gem quality grants" in joined_stats or "secondary quality" in joined_stats
-        skill_ovr = "Arc" if (tpl_kind == "caster_es_crit" and has_alt) else None
+        matched_choice = next((c for c in auto_choices if c[0] == template_override), None)
+        if matched_choice is not None:
+            tpl_kind, use_bow, normal_chest, skill_ovr = matched_choice
+        else:
+            tpl_kind = template_override
+            use_bow = False
+            skill_ovr = None
 
     asc_info = active_tree.get_ascendancy(detail.name)
     if asc_info is None:
@@ -637,7 +694,7 @@ def probe_ascendancy_day0(
         if "staff" in joined and "focus" in joined and tpl_kind == "caster_es_crit":
             staff_txt = (
                 f"Rarity: RARE\nDay0 2H Staff\n{live_bases['staff']}\nImplicits: 0\n"
-                "+5 to Level of all Spell Skills\n120% increased Spell Damage\n"
+                "+4 to Level of all Spell Skills\n120% increased Spell Damage\n"
                 "30% increased Cast Speed\n120% increased Critical Hit Chance for Spells\n"
                 "+55% to Critical Damage Bonus"
             )
@@ -893,7 +950,7 @@ def run_day0_probe_suite(
     template_override: TemplateKind | Literal["auto"] = "auto",
 ) -> Day0ProbeSuiteReport:
     """Run geared L90 Day-0 PoB2 probes across all (or selected) ascendancies."""
-    ms = MetaService()
+    ms = _default_pob2_meta_service()
     bs = BuildService()
     active_tree = ms.get_tree()
     ver = active_tree.tree_version

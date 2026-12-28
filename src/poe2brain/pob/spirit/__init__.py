@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""Exact 0/1 integer knapsack Spirit reservation auditor & optimizer for PoE2 0.5.5."""
+"""Exact 0/1 integer knapsack Spirit reservation auditor & optimizer for PoE2."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from poe2brain.pob.spirit.scoring import (
     _detect_archetype,
     _lookup_skill_mechanics,
     _score_spirit_skill,
-    measure_spirit_skills_in_pob,
 )
 
 __all__ = [
@@ -46,7 +45,6 @@ __all__ = [
     "_lookup_skill_mechanics",
     "_matches_weapon_set",
     "_score_spirit_skill",
-    "measure_spirit_skills_in_pob",
     "normalize_spirit_objective",
     "optimize_spirit_reservations",
     "solve_spirit_knapsack",

@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from poe2brain.config import DEFAULT_LEAGUE
-from poe2brain.models.common import AffixSide, Poe2Model
+from poe2brain.models.common import AffixSide, Poe2Model, PricedReport
 from poe2brain.models.items import ItemRarity
 
 BudgetTier = Literal["low", "mid", "high"]
@@ -75,6 +75,7 @@ class CraftRecipeSpec(Poe2Model):
     live_trade_priority: int = 10
     query_live_base: bool = False
     notes: str = ""
+    patch_1_0_warning: str | None = None
 
 
 class MarketQuoteSummary(Poe2Model):
@@ -142,11 +143,10 @@ class CraftProfitEvaluation(Poe2Model):
     warnings: list[str] = Field(default_factory=list)
 
 
-class CraftProfitScanReport(Poe2Model):
+class CraftProfitScanReport(PricedReport):
     league: str = DEFAULT_LEAGUE
     divine_rate_ex: float
     chaos_rate_ex: float
-    price_source: str
     live_trade_queries_used: int = 0
     total_recipes_evaluated: int = 0
     profitable_count: int = 0
@@ -157,7 +157,7 @@ class CraftProfitScanReport(Poe2Model):
 
 
 def default_curated_recipes() -> list[CraftRecipeSpec]:
-    """Curated Patch 0.5.5 recipes across Low (<5 Div), Mid (5-40 Div), and High (40+ Div)."""
+    """Curated PoE2 recipes across Low (<5 Div), Mid (5-40 Div), and High (40+ Div)."""
     return [
         CraftRecipeSpec(
             recipe_id="sekhema_boots_35ms_es",
@@ -284,9 +284,9 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
         ),
         CraftRecipeSpec(
             recipe_id="staff_plus6_spell_archmage",
-            name="Paralysing Staff (ilvl 81): +6 All Spell Skills + (38-43)% Cast Speed + Mana",
+            name="Paralysing Staff (ilvl 81): +4 All Spell Skills + (39-47)% Cast Speed + Mana",
             budget_tier="low",
-            archetype="Cross-Side Sinistral Crystallisation + Perfect Essence + Celestial Alloy",
+            archetype="Cross-Side Dextral Crystallisation + Perfect Essence + Dual Alloys",
             base_type="Paralysing Staff",
             ilvl=81,
             live_trade_priority=3,
@@ -299,7 +299,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             exit_market=MarketQuerySpec(
                 category="weapon.staff",
                 stat_filters=[
-                    ("Level of all Spell Skills", 5, None),
+                    ("Level of all Spell Skills", 4, None),
                     ("Cast Speed", 35, None),
                     ("maximum Mana", 135, None),
                     ("Spell Damage per 100 maximum Mana", 4, None),
@@ -309,35 +309,47 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             stages=[
                 CraftStageSpec(
                     kind="magic_opener",
-                    description="Open Magic base with any Prefix so Greater Essence lands cleanly",
+                    description="Open Magic base with any roll",
                     lever="Orb of Transmutation",
                     accept_any_roll=True,
                 ),
                 CraftStageSpec(
-                    kind="essence_regal",
-                    description="Guarantee (38-43)% increased Cast Speed Suffix (Magic -> Rare)",
-                    lever="Greater Essence of Alacrity",
+                    kind="regal_step",
+                    description="Upgrade Magic -> Rare adding a disposable Suffix",
+                    lever="Regal Orb",
+                    omens=["Omen of Dextral Coronation"],
                 ),
                 CraftStageSpec(
                     kind="pad_mods",
-                    description="Ensure 2 disposable Prefixes exist for cross-side Sinistral swaps",
+                    description="Ensure 1 disposable Prefix so Sinistral Crystallisation is 100%",
                     pad_side=AffixSide.PREFIX,
+                    pad_count=1,
+                ),
+                CraftStageSpec(
+                    kind="pad_mods",
+                    description="Ensure 2 disposable Suffixes for cross-side Dextral swaps",
+                    pad_side=AffixSide.SUFFIX,
                     pad_count=2,
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove 1 disposable Prefix & force +5 All Spell Skills Suffix",
+                    description="Replace opener Prefix & force +3 All Spell Skills Prefix",
                     lever="Perfect Essence of Sorcery",
                     omens=["Omen of Sinistral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
                     description=(
-                        "Remove remaining disposable Prefix & force +1 All Spell Skills + "
-                        "(142-188) Mana Prefix"
+                        "Remove Suffix #1 & force +1 All Spell Skills + (142-188) Mana Prefix"
                     ),
                     lever="Celestial Alloy",
-                    omens=["Omen of Sinistral Crystallisation"],
+                    omens=["Omen of Dextral Crystallisation"],
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Suffix #2 & force (39-47)% Cast Speed + Extra Cold Suffix",
+                    lever="Transcendent Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="desecration_unveil",
@@ -351,19 +363,25 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 ),
             ],
             notes=(
-                "Cross-side Omen of Sinistral Crystallisation removes disposable Prefixes while "
-                "Perfect Essence of Sorcery (+5 Spell) & Celestial Alloy (+1 Spell + Mana) land "
-                "with 100% determinism and 0% risk to Cast Speed!"
+                "1.0.0 cross-side Omen of Dextral Crystallisation removes disposable Suffixes "
+                "while Perfect Essence of Sorcery (+3 Spell Prefix), Celestial Alloy (+1 Spell "
+                "+ Mana Prefix), Transcendent Alloy (Cast Speed Suffix), and Kurgal Desecration "
+                "land with 100% determinism."
+            ),
+            patch_1_0_warning=(
+                "Updated for PoE2 1.0.0: +Level of Spell Skills on Staves moved from Suffix to "
+                "Prefix (Perfect Essence of Sorcery +3 Prefix + Celestial Alloy +1 Prefix = +4 "
+                "All Spell Skills; https://pathofexile2.com/community/post/683)."
             ),
         ),
         CraftRecipeSpec(
             recipe_id="wand_plus6_lightning_archmage",
             name=(
-                "Galvanic Wand (ilvl 81): +5 Lightning & +1 All Spell (+6) + "
+                "Galvanic Wand (ilvl 81): +4 Lightning & +1 All Spell (+5) + "
                 "Cast Speed + Mana + Ele Dmg"
             ),
             budget_tier="mid",
-            archetype="Tag-Culled Base + Cross-Side Sinistral Alloys + Amanamu Desecration",
+            archetype="Tag-Culled Base + Cross-Side Dextral Alloys + Amanamu Desecration",
             base_type="Galvanic Wand",
             ilvl=81,
             live_trade_priority=4,
@@ -377,7 +395,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             exit_market=MarketQuerySpec(
                 category="weapon.wand",
                 stat_filters=[
-                    ("Level of all Lightning Spell Skills", 5, None),
+                    ("Level of all Lightning Spell Skills", 4, None),
                     ("Level of all Spell Skills", 1, None),
                     ("Cast Speed", 25, None),
                     ("Elemental Damage", 70, None),
@@ -388,40 +406,40 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 CraftStageSpec(
                     kind="magic_opener",
                     description=(
-                        "Roll +5 Lightning Spell Skills on tag-culled Galvanic Wand "
+                        "Roll +4 Lightning Spell Skills Prefix on tag-culled Galvanic Wand "
                         "(abandon missed bases)"
                     ),
                     lever="Perfect Orb of Transmutation",
                     secondary_lever="Greater Orb of Augmentation",
-                    target_mod="GlobalLightningSpellGemsLevelWeapon5",
+                    target_mod="GlobalLightningSpellGemsLevelWeaponPrefix4",
                 ),
                 CraftStageSpec(
                     kind="regal_step",
-                    description="Upgrade Magic -> Rare forcing a disposable Prefix",
+                    description="Upgrade Magic -> Rare forcing a disposable Suffix",
                     lever="Regal Orb",
-                    omens=["Omen of Sinistral Coronation"],
+                    omens=["Omen of Dextral Coronation"],
                 ),
                 CraftStageSpec(
                     kind="pad_mods",
-                    description="Ensure 2 disposable Prefixes (protecting +5 Lightning Suffix)",
-                    pad_side=AffixSide.PREFIX,
+                    description="Ensure 2 disposable Suffixes (protecting +4 Lightning Prefix)",
+                    pad_side=AffixSide.SUFFIX,
                     pad_count=2,
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
                     description=(
-                        "Remove Prefix #1 & force (26-31)% Cast Speed + (7-11)% Extra Cold Suffix"
+                        "Remove Suffix #1 & force +1 All Spell Skills + (142-188) Mana Prefix"
                     ),
-                    lever="Transcendent Alloy",
-                    omens=["Omen of Sinistral Crystallisation"],
+                    lever="Celestial Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
                     description=(
-                        "Remove Prefix #2 & force +1 All Spell Skills + (142-188) Mana Prefix"
+                        "Remove Suffix #2 & force (26-31)% Cast Speed + (7-11)% Extra Cold Suffix"
                     ),
-                    lever="Celestial Alloy",
-                    omens=["Omen of Sinistral Crystallisation"],
+                    lever="Transcendent Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="desecration_unveil",
@@ -433,8 +451,13 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             ],
             notes=(
                 "Galvanic Wand's native no_fire/cold/chaos/phys_spell_mods tags shrink the "
-                "Perfect Transmutation pool from 10,050 to 8,050 (+25% hit rate), followed by 3 "
-                "100%-deterministic Alloy & Boss-Bone steps without needing a Fracturing Orb."
+                "Perfect Transmutation prefix pool for +4 Lightning Spell Skills, followed by 3 "
+                "100%-deterministic Dextral Alloy & Boss-Bone steps without a Fracturing Orb."
+            ),
+            patch_1_0_warning=(
+                "Updated for PoE2 1.0.0: +Level of Spell Skills on Wands moved to Prefix (up to "
+                "+4 specific / +3 all); opener & Dextral Crystallisation protect the +4 Prefix "
+                "(https://pathofexile2.com/community/post/683)."
             ),
         ),
         CraftRecipeSpec(
@@ -787,15 +810,20 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 "100% deterministic 4-affix craft using cross-side Sinistral Crystallisation "
                 "plus Kurgal 2-pool Prefix Desecration with 0% collateral risk."
             ),
+            patch_1_0_warning=(
+                "PoE2 1.0.0 change: Essence of the Breach's +20% to Maximum Quality modifier now "
+                "lands Fractured, and the on-item Quality cap increased from 40% to 50% "
+                "(https://pathofexile2.com/community/post/683)."
+            ),
         ),
         CraftRecipeSpec(
             recipe_id="focus_plus2_spell_transcendent_es",
             name=(
-                "Tasalian Focus (ilvl 80): +2 All Spell Skills + "
-                "(26-31)% Cast Speed + Extra Cold + ES%"
+                "Tasalian Focus (ilvl 80): +1 All Spell Skills Prefix + "
+                "(26-31)% Cast Speed + Extra Cold + Runic Ward"
             ),
             budget_tier="low",
-            archetype="Basic-Floor Skill Level Opener + Sovereign & Transcendent Alloys",
+            archetype="Basic-Floor Skill Level Prefix Opener + Dextral Alloys",
             base_type="Tasalian Focus",
             ilvl=80,
             live_trade_priority=12,
@@ -810,7 +838,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 category="armour.focus",
                 min_es=240,
                 stat_filters=[
-                    ("Level of all Spell Skills", 2, None),
+                    ("Level of all Spell Skills", 1, None),
                     ("Cast Speed", 25, None),
                 ],
                 fallback_price_ex=1950.0,
@@ -819,39 +847,44 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             stages=[
                 CraftStageSpec(
                     kind="magic_opener",
-                    description="Roll +2 All Spell Skills (req_lvl=41 — use basic floor=1 orbs!)",
+                    description="Roll +1 All Spell Skills Prefix (req_lvl=33 — use basic floor=1!)",
                     lever="Orb of Transmutation",
                     secondary_lever="Orb of Augmentation",
-                    target_mod="GlobalSpellGemsLevel2",
+                    target_mod="GlobalSpellGemsLevelFociPrefix1",
                 ),
                 CraftStageSpec(
                     kind="pad_mods",
-                    description="Upgrade Magic -> Rare & pad 2 disposable Prefixes",
-                    pad_side=AffixSide.PREFIX,
+                    description="Upgrade Magic -> Rare & pad 2 disposable Suffixes",
+                    pad_side=AffixSide.SUFFIX,
                     pad_count=2,
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove Prefix #1 & force (26-31)% Cast Speed + Extra Cold Suffix",
-                    lever="Transcendent Alloy",
-                    omens=["Omen of Sinistral Crystallisation"],
+                    description="Remove Suffix #1 & force (24-30)% Runic Ward Prefix",
+                    lever="Sovereign Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove Prefix #2 & force (24-30)% Runic Ward Prefix",
-                    lever="Sovereign Alloy",
-                    omens=["Omen of Sinistral Crystallisation"],
+                    description="Remove Suffix #2 & force (26-31)% Cast Speed + Extra Cold Suffix",
+                    lever="Transcendent Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
                 ),
             ],
             notes=(
-                "Anti-trap: +2 All Spell Skills on Focus is req_lvl=41, so Greater/Perfect "
+                "Anti-trap: +1 All Spell Skills Prefix on Focus is req_lvl=33, so Greater/Perfect "
                 "Transmutation (floor 55/70) has 0.0% hit probability! Basic orbs hit cleanly."
+            ),
+            patch_1_0_warning=(
+                "Updated for PoE2 1.0.0: +Level of Spell Skills on Foci moved to Prefix (+1 max, "
+                "ilvl 33) and Dextral Crystallisation protects the +1 Prefix "
+                "(https://pathofexile2.com/community/post/683)."
             ),
         ),
         CraftRecipeSpec(
             recipe_id="fractured_wand_plus6_mirror_tier",
             name=(
-                "Galvanic Wand (ilvl 81): Fractured +5 Lightning + +1 All Spell + "
+                "Galvanic Wand (ilvl 81): Fractured +4 Lightning + +1 All Spell + "
                 "Cast Speed + Augment Effect"
             ),
             budget_tier="high",
@@ -869,7 +902,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             exit_market=MarketQuerySpec(
                 category="weapon.wand",
                 stat_filters=[
-                    ("Level of all Lightning Spell Skills", 5, None),
+                    ("Level of all Lightning Spell Skills", 4, None),
                     ("Level of all Spell Skills", 1, None),
                     ("effect of Socketed Augment Items", 20, None),
                 ],
@@ -879,10 +912,10 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             stages=[
                 CraftStageSpec(
                     kind="magic_opener",
-                    description="Roll +5 Lightning Spell Skills on ilvl 81 Galvanic Wand",
+                    description="Roll +4 Lightning Spell Skills Prefix on ilvl 81 Galvanic Wand",
                     lever="Perfect Orb of Transmutation",
                     secondary_lever="Greater Orb of Augmentation",
-                    target_mod="GlobalLightningSpellGemsLevelWeapon5",
+                    target_mod="GlobalLightningSpellGemsLevelWeaponPrefix4",
                 ),
                 CraftStageSpec(
                     kind="regal_step",
@@ -896,30 +929,36 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 ),
                 CraftStageSpec(
                     kind="fracture_lock",
-                    description="Lock +5 Lightning Spell Skills with Fracturing Orb (25.0%)",
-                    target_mod="GlobalLightningSpellGemsLevelWeapon5",
+                    description="Lock +4 Lightning Spell Skills Prefix with Fracturing Orb (25.0%)",
+                    target_mod="GlobalLightningSpellGemsLevelWeaponPrefix4",
                 ),
                 CraftStageSpec(
                     kind="pad_mods",
-                    description="Ensure 3 disposable Prefixes for triple deterministic Alloys",
+                    description="Ensure 2 disposable Prefixes (Fractured +4 is protected)",
                     pad_side=AffixSide.PREFIX,
-                    pad_count=3,
+                    pad_count=2,
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove Prefix #1 & force (26-31)% Cast Speed + Extra Cold Suffix",
+                    description="Remove Prefix #2 & force (26-31)% Cast Speed + Extra Cold Suffix",
                     lever="Transcendent Alloy",
                     omens=["Omen of Sinistral Crystallisation"],
                 ),
                 CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove Prefix #2 & force (20-30)% Socketed Augment Effect Suffix",
+                    description="Remove Prefix #3 & force (20-30)% Socketed Augment Effect Suffix",
                     lever="Sovereign Alloy",
                     omens=["Omen of Sinistral Crystallisation"],
                 ),
                 CraftStageSpec(
+                    kind="pad_mods",
+                    description="Add 1 disposable Prefix for Celestial Alloy swap",
+                    pad_side=AffixSide.PREFIX,
+                    pad_count=1,
+                ),
+                CraftStageSpec(
                     kind="crystallisation_swap",
-                    description="Remove Prefix #3 & force +1 All Spell Skills + (142-188) Mana",
+                    description="Remove disposable Prefix & force +1 All Spell Skills + Mana",
                     lever="Celestial Alloy",
                     omens=["Omen of Sinistral Crystallisation"],
                 ),
@@ -932,15 +971,21 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 ),
             ],
             notes=(
-                "Fracturing +5 Lightning unlocks all 3 Suffixes (+5 Lt, Transcendent Cast Speed, "
-                "Sovereign 30% Augment Effect) plus +1 All Spell & Amanamu Ele Dmg."
+                "Fracturing the 1.0.0 +4 Lightning Spell Skills Prefix protects it from Sinistral "
+                "Crystallisation while landing Transcendent Cast Speed, Sovereign Augment Effect, "
+                "Celestial +1 All Spell + Mana, and Amanamu Elemental Damage deterministically."
+            ),
+            patch_1_0_warning=(
+                "Updated for PoE2 1.0.0: +Level of Spell Skills on Wands moved to Prefix (+4 "
+                "specific max); fracturing the +4 Prefix unlocks deterministic Sinistral Alloy "
+                "finishing (https://pathofexile2.com/community/post/683)."
             ),
         ),
         CraftRecipeSpec(
             recipe_id="verisium_runic_fork_proj_transform",
             name="Verisium Anvil: Runic Fork -> Runemastered Runic Fork (+2 Spell Projectiles)",
             budget_tier="low",
-            archetype="Patch 0.5 Verisium Anvil 1-in-3 Base Implicit Transform",
+            archetype="Verisium Anvil 1-in-3 Base Implicit Transform",
             base_type="Runic Fork",
             ilvl=81,
             live_trade_priority=14,
@@ -975,7 +1020,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             recipe_id="expedition_tablet_verisium_roll",
             name="Expedition Tablet Rolling (Logbooks / Verisium / Rare Monsters)",
             budget_tier="low",
-            archetype="0.5.5 Map Device Tablet Flipping & Juicing",
+            archetype="Map Device Tablet Flipping & Juicing",
             base_type="Expedition Tablet",
             ilvl=82,
             live_trade_priority=6,
@@ -1008,7 +1053,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 ),
             ],
             notes=(
-                "High-velocity 0.5.5 hideout flip popularized on YouTube/Reddit: mass-roll "
+                "High-velocity hideout flip popularized on YouTube/Reddit: mass-roll "
                 "Expedition Tablets for Logbook Quantity, Verisium, or Rare Monsters and slot "
                 "directly into the Map Device (or sell bulk)."
             ),
@@ -1066,6 +1111,241 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
                 "Sapphire jewels have a compact ES + Spell/Crit pool; hitting T1 ES + Spell Damage "
                 "or Crit sells rapidly to CI Stormweaver, Chronomancer, and Blood Mage builds."
             ),
+            patch_1_0_warning=(
+                "PoE2 1.0.0 change: Critical Hit Chance was removed from Jewels (generic Critical "
+                "Damage Bonus remains), and Ancient/Potent Liquid Contempt +1 Prefix/+1 Suffix "
+                "modifiers are now Fractured (https://pathofexile2.com/community/post/683)."
+            ),
+        ),
+        CraftRecipeSpec(
+            recipe_id="trap_masterwork_limit_battle_1_0",
+            name=(
+                "Masterwork Trap (ilvl 82): +2 Trap Limit + +3 Attack Skills + "
+                "(25-33)% Extra Lightning (2H)"
+            ),
+            budget_tier="mid",
+            archetype="1.0 Trap Limit Opener + 2H Perfect Essences (No Alloys/Abyss)",
+            base_type="Masterwork Trap",
+            ilvl=82,
+            live_trade_priority=9,
+            base_market=MarketQuerySpec(
+                category="weapon",
+                base_type="Masterwork Trap",
+                rarity="normal",
+                min_ilvl=82,
+                fallback_price_ex=25.0,
+            ),
+            exit_market=MarketQuerySpec(
+                category="weapon",
+                base_type="Masterwork Trap",
+                stat_filters=[
+                    ("Level of all Attack Skills", 3, None),
+                    ("Damage as Extra Lightning Damage", 25, None),
+                ],
+                fallback_price_ex=4800.0,
+                fallback_liquidity_count=18,
+            ),
+            stages=[
+                CraftStageSpec(
+                    kind="magic_opener",
+                    description=(
+                        "Roll +2 to Trap Limit Suffix (req_lvl=70) via Perfect Transmute/Aug"
+                    ),
+                    lever="Perfect Orb of Transmutation",
+                    secondary_lever="Perfect Orb of Augmentation",
+                    target_mod="TrapGlobalLimit2",
+                ),
+                CraftStageSpec(
+                    kind="regal_step",
+                    description="Upgrade Magic -> Rare adding 1 disposable Prefix",
+                    lever="Regal Orb",
+                    omens=["Omen of Sinistral Coronation"],
+                ),
+                CraftStageSpec(
+                    kind="pad_mods",
+                    description="Ensure 2 disposable Prefixes (protecting +2 Trap Limit Suffix)",
+                    pad_side=AffixSide.PREFIX,
+                    pad_count=2,
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Prefix #1 & force 2H +3 All Attack Skills Suffix",
+                    lever="Perfect Essence of Battle",
+                    omens=["Omen of Sinistral Crystallisation"],
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Prefix #2 & force 2H Gain (25-33)% Extra Lightning Prefix",
+                    lever="Perfect Essence of Electricity",
+                    omens=["Omen of Sinistral Crystallisation"],
+                ),
+            ],
+            notes=(
+                "Masterwork Trap grants +1 Trap Limit implicit; stacking +2 Trap Limit Suffix "
+                "reaches +3 total limit (+8 Traps). Traps receive full 2H Perfect Essence values "
+                "(+3 Attack Skills, 25-33% Extra Ele/Phys) but cannot use Verisium Alloys or "
+                "Essence of the Abyss. Finish any dead mod with Sovereign Iron Forgemark "
+                "(unfractured)."
+            ),
+            patch_1_0_warning=(
+                "PoE2 1.0.0 Trap weapon rules: 2H Perfect Essences, Weapon Forgemarks, and "
+                "Bloodvial of Komaki apply; Verisium Alloys and Essence of the Abyss do not "
+                "(https://pathofexile2.com/community/post/683)."
+            ),
+        ),
+        CraftRecipeSpec(
+            recipe_id="quiver_visceral_bow_proj_chain_1_0",
+            name=(
+                "Visceral Quiver (ilvl 81): +1 Projectile Skills + (36-40)% Bow Dmg + "
+                "Chain + Proj Speed->Bow Dmg"
+            ),
+            budget_tier="mid",
+            archetype="1.0 Basic Opener + Hysteria + Mystic Alloy Chain + Ulaman Desecration",
+            base_type="Visceral Quiver",
+            ilvl=81,
+            live_trade_priority=10,
+            base_market=MarketQuerySpec(
+                category="armour.quiver",
+                base_type="Visceral Quiver",
+                rarity="normal",
+                min_ilvl=81,
+                fallback_price_ex=15.0,
+            ),
+            exit_market=MarketQuerySpec(
+                category="armour.quiver",
+                base_type="Visceral Quiver",
+                stat_filters=[
+                    ("Level of all Projectile Skills", 1, None),
+                    ("Damage with Bow Skills", 35, None),
+                ],
+                fallback_price_ex=5200.0,
+                fallback_liquidity_count=20,
+            ),
+            stages=[
+                CraftStageSpec(
+                    kind="magic_opener",
+                    description="Roll +1 Projectile Skills Suffix (req_lvl=5 — use basic floor=1!)",
+                    lever="Orb of Transmutation",
+                    secondary_lever="Orb of Augmentation",
+                    target_mod="GlobalProjectileSkillGemLevel1",
+                ),
+                CraftStageSpec(
+                    kind="regal_step",
+                    description="Upgrade Magic -> Rare adding 1 disposable Prefix",
+                    lever="Regal Orb",
+                    omens=["Omen of Sinistral Coronation"],
+                ),
+                CraftStageSpec(
+                    kind="pad_mods",
+                    description="Ensure 2 disposable Prefixes (protecting +1 Projectile Suffix)",
+                    pad_side=AffixSide.PREFIX,
+                    pad_count=2,
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Prefix #1 & force (25-35)% Projectile Chain Suffix",
+                    lever="Mystic Alloy",
+                    omens=["Omen of Sinistral Crystallisation"],
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Prefix #2 & force (36-40)% Bow Damage Prefix",
+                    lever="Essence of Hysteria",
+                    omens=["Omen of Sinistral Crystallisation"],
+                ),
+                CraftStageSpec(
+                    kind="desecration_unveil",
+                    description="Unveil Ulaman Proj Speed applies to Bow Damage Prefix (100%)",
+                    lever="Preserved Jawbone",
+                    omens=["Omen of the Sovereign", "Omen of Sinistral Necromancy"],
+                    target_mod={
+                        "query": "Projectile Speed also apply to Damage with Bows",
+                        "source_pool": "desecrated",
+                    },
+                ),
+            ],
+            notes=(
+                "1.0 Quiver blueprint: +1 Projectile Skills is req_lvl=5 (never use "
+                "Greater/Perfect Transmute), T9 flat ele (Cremating/Entombing/Electrocuting) "
+                "were removed, and Ulaman Sinistral Desecration lands Proj Speed -> Bow Damage "
+                "with 100% determinism."
+            ),
+            patch_1_0_warning=(
+                "PoE2 1.0.0 Quiver changes: Top ilvl-75 flat ele tiers (Cremating/Entombing/"
+                "Electrocuting) removed; T1 Bow Dmg is 41-45% and T1 Proj Speed is 36-40% "
+                "(https://pathofexile2.com/community/post/683)."
+            ),
+        ),
+        CraftRecipeSpec(
+            recipe_id="sceptre_hallowed_minion_puppet_1_0",
+            name=(
+                "Hallowed Sceptre (ilvl 81): +4 Minion Skills Prefix + Aura Magnitude + "
+                "Puppet Master Stacks"
+            ),
+            budget_tier="mid",
+            archetype="1.0 Prefix +4 Minion Opener + Cross-Side Dextral Command & Runebinder",
+            base_type="Hallowed Sceptre",
+            ilvl=81,
+            live_trade_priority=10,
+            base_market=MarketQuerySpec(
+                category="weapon.sceptre",
+                base_type="Hallowed Sceptre",
+                rarity="normal",
+                min_ilvl=81,
+                fallback_price_ex=20.0,
+            ),
+            exit_market=MarketQuerySpec(
+                category="weapon.sceptre",
+                stat_filters=[
+                    ("Level of all Minion Skills", 4, None),
+                    ("Aura Skills have", 15, None),
+                ],
+                fallback_price_ex=6400.0,
+                fallback_liquidity_count=16,
+            ),
+            stages=[
+                CraftStageSpec(
+                    kind="magic_opener",
+                    description="Roll +4 All Minion Skills Prefix (ilvl 78) via Perfect Transmute",
+                    lever="Perfect Orb of Transmutation",
+                    secondary_lever="Greater Orb of Augmentation",
+                    target_mod="GlobalMinionSpellSkillGemLevelWeaponPrefix4",
+                ),
+                CraftStageSpec(
+                    kind="regal_step",
+                    description="Upgrade Magic -> Rare adding 1 disposable Suffix",
+                    lever="Regal Orb",
+                    omens=["Omen of Dextral Coronation"],
+                ),
+                CraftStageSpec(
+                    kind="pad_mods",
+                    description="Ensure 2 disposable Suffixes (protecting +4 Minion Prefix)",
+                    pad_side=AffixSide.SUFFIX,
+                    pad_count=2,
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Suffix #1 & force (15-20)% Aura Magnitude Suffix",
+                    lever="Perfect Essence of Command",
+                    omens=["Omen of Dextral Crystallisation"],
+                ),
+                CraftStageSpec(
+                    kind="crystallisation_swap",
+                    description="Remove Suffix #2 & force +(3-4) max Puppet Master stacks Suffix",
+                    lever="The Runebinder's Alloy",
+                    omens=["Omen of Dextral Crystallisation"],
+                ),
+            ],
+            notes=(
+                "1.0 Minion Sceptre blueprint: +4 Minion Skills rolls as a Prefix (ilvl 78), so "
+                "cross-side Dextral Crystallisation safely swaps disposable Suffixes into Perfect "
+                "Essence of Command (Aura Magnitude) and The Runebinder's Alloy (Puppet Master)."
+            ),
+            patch_1_0_warning=(
+                "PoE2 1.0.0 Sceptre changes: +4 Minion Skills is a Prefix (ilvl 78) and Sceptres "
+                "gained Puppet Master Alloys (Adaptive Prefix + Runebinder's Suffix; "
+                "https://pathofexile2.com/community/post/683)."
+            ),
         ),
         CraftRecipeSpec(
             recipe_id="headhunter_chance_negative_ev_check",
@@ -1100,7 +1380,7 @@ def default_curated_recipes() -> list[CraftRecipeSpec]:
             ],
             notes=(
                 "Included to prove mathematically why chancing T0 Headhunter (~110 Div expected "
-                "cost vs ~8.7 Div market buy) is a -92% ROI trap in Forbidden Rites."
+                "cost vs ~8.7 Div market buy) is a -92% ROI trap in live PoE2."
             ),
         ),
     ]

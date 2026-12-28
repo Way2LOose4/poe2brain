@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import Field, model_validator
 
 from poe2brain.config import DEFAULT_LEAGUE
 from poe2brain.models.common import Poe2Model, SaleType
+
+BudgetObjective = Literal["dps", "defence"]
+
+
+class BudgetPick(Poe2Model):
+    slot: str = Field(min_length=1)
+    listing_id: str = Field(min_length=1)
+    price_exalted: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    price_amount: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    price_currency: str | None = None
+    label: str | None = None
+    trade_url: str | None = None
+    required_level: int | None = Field(default=None, ge=0)
+    gold_fee: int | None = Field(default=None, ge=0)
+
+
+class BudgetOffer(BudgetPick):
+    item_text: str = Field(min_length=1)
 
 
 class CurrencyQuote(Poe2Model):
@@ -23,7 +42,29 @@ class CurrencyQuote(Poe2Model):
     source: str = "poe2scout"
 
 
-class TradeListing(Poe2Model):
+class ListingRanking(Poe2Model):
+    attribute_score: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    score_per_exalted: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    pareto_optimal: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    best_value: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class CraftVsBuyVerdict(Poe2Model):
+    finished_floor_ex: float | None
+    best_semi_base_ex: float | None = None
+    craft_material_ex: float | None = None
+    success_prob: float | None = None
+    expected_total_ex: float | None = None
+    savings_ex: float | None = None
+    savings_ratio: float | None = None
+    verdict: Literal["CRAFT", "BUY_FINISHED"] | None = None
+    listing_id: str | None = None
+    trade_url: str | None = None
+    lever: str | None = None
+    omens: list[str] = Field(default_factory=list)
+
+
+class TradeListing(ListingRanking):
     listing_id: str
     item_name: str | None = None
     base_type: str
@@ -41,6 +82,22 @@ class TradeListing(Poe2Model):
     indexed_at: str | None = None
     pob_item_text: str | None = None
     mod_lines: list[str] = Field(default_factory=list)
+    rarity: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    quality: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    rune_sockets: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    gem_level: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    gem_sockets: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    physical_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    elemental_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    total_dps: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    attacks_per_second: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    critical_hit_chance: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    armour: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    evasion: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    energy_shield: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    ward: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    block_chance: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    spirit: int | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _infer_sale_type(self) -> TradeListing:
@@ -66,6 +123,7 @@ class PriceDistribution(Poe2Model):
     median_exalted: float | None = None
     p75_exalted: float | None = None
     securable_min_exalted: float | None = None
+    securable_p10_exalted: float | None = None
     securable_median_exalted: float | None = None
     securable_median_gold_fee: int | None = None
 
@@ -88,3 +146,9 @@ class PriceCheckResult(Poe2Model):
     matched_filters: list[str] = Field(default_factory=list)
     dropped_filters: list[str] = Field(default_factory=list)
     relaxation_steps: int = 0
+    prefix_count: int | None = None
+    suffix_count: int | None = None
+    open_prefixes: int | None = None
+    open_suffixes: int | None = None
+    divine_reroll_upside: bool | None = None
+    craft_verdict: str | None = None

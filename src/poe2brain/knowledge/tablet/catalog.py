@@ -10,6 +10,7 @@ from pathlib import Path
 
 from poe2brain.config import get_gamedata_db_path
 from poe2brain.knowledge.db import GamedataDB
+from poe2brain.knowledge.regex import _sanitize_stat_text
 from poe2brain.knowledge.tablet.data import (
     _MOD_VALUE_TAGS,
     _PLURAL_NORMALIZATIONS,
@@ -19,11 +20,16 @@ from poe2brain.knowledge.tablet.data import (
     ZH_TABLET_KEYWORD_MAP,
 )
 from poe2brain.knowledge.tablet.models import TabletGoal, TabletModOption, _TabletBaseRecord
-from poe2brain.knowledge.waystone_regex import _sanitize_stat_text
 
-_USES_REMAINING_RE = re.compile(r"(?P<uses>\d+)(?:\(\d+-\d+\))?\s+uses remaining", re.I)
+_USES_REMAINING_RE = re.compile(
+    r"(?:(?P<uses>\d+)(?:\(\d+-\d+\))?\s+uses remaining"
+    r"|(?:剩余|剩餘)\s*(?P<zh_uses>\d+)\s*次使用(?:次数|次數))",
+    re.I,
+)
 _TABLET_IMPLICIT_LINE_RE = re.compile(
     r"^(?:\d+(?:\(\d+-\d+\))?\s+uses remaining"
+    r"|(?:剩余|剩餘)\s*\d+\s*次使用(?:次数|次數)"
+    r"|(?:为|為)一张地[图圖]添加.+"
     r"|Adds .+ to a Map"
     r"|Empowers the Map Boss of a Map"
     r"|Maps contain an? .+ Encounter)$",
@@ -79,8 +85,12 @@ def _normalize_match_text(text: str) -> str:
     norm = _ROLL_RANGE_CAPTURE_RE.sub("#", text.strip().lower())
     norm = _NUMBER_RE.sub("#", norm)
     norm = norm.replace("+#", "#")
-    norm = re.sub(r"\bin your maps\b", "in map", norm)
-    norm = re.sub(r"\bin maps\b", "in map", norm)
+    norm = re.sub(r"^(?:your\s+maps?|maps?|areas?)\s+contain(?:s)?\s+", "area contains ", norm)
+    norm = re.sub(r"^(?:your\s+maps?|maps?|areas?)\s+(?:has|have)\s+", "", norm)
+    norm = re.sub(r"^(?:your\s+maps?|maps?|areas?)\s+(?:is|are)\s+", "area is ", norm)
+    norm = re.sub(r"\bin\s+(?:affected\s+maps?|your\s+maps?|this\s+area|areas?|maps?)\b", "", norm)
+    norm = re.sub(r"\bincreased\s+number\s+of\s+", "increased ", norm)
+    norm = re.sub(r"\ban?\s+additional\b", "# additional", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
     for plural, singular in _PLURAL_NORMALIZATIONS:
         norm = re.sub(rf"\b{plural}\b", singular, norm)
@@ -116,7 +126,7 @@ def _load_tablet_catalog(db: GamedataDB) -> dict[str, _TabletBaseRecord]:
         """
         SELECT name, item_class, poe2db_slug, drop_level, max_prefixes, max_suffixes, implicits_json
         FROM base_items
-        WHERE item_class = 'TowerAugmentation' AND is_live_poe2 = 1
+        WHERE item_class IN ('TowerAugmentation', 'Tablet') AND is_live_poe2 = 1
         ORDER BY poe2db_slug
         """
     )
@@ -210,8 +220,8 @@ def _load_tablet_catalog(db: GamedataDB) -> dict[str, _TabletBaseRecord]:
             zh_name=zh_by_en.get(name),
             item_class=str(br["item_class"]),
             drop_level=int(br["drop_level"]),
-            max_prefixes=int(br["max_prefixes"]),
-            max_suffixes=int(br["max_suffixes"]),
+            max_prefixes=min(2, int(br["max_prefixes"])),
+            max_suffixes=min(2, int(br["max_suffixes"])),
             implicit_effect=implicit_effect,
             default_uses=default_uses,
             prefixes=prefixes,
@@ -265,16 +275,27 @@ def resolve_tablet_slug(query: str, catalog: dict[str, _TabletBaseRecord] | None
                 return slug
 
     for alias, slug in sorted(TABLET_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
-        if alias in ("precursor tablet", "generic", "generic tablet"):
+        if alias in (
+            "precursor tablet",
+            "generic",
+            "generic tablet",
+            "先驱石板",
+            "先驅石板",
+            "通用碑牌",
+        ):
             continue
         if alias in base_norm or alias.replace(" ", "") in compact:
             return slug
 
-    if "precursor tablet" in base_norm or base_norm == "tablet":
+    if (
+        "precursor tablet" in base_norm
+        or base_norm == "tablet"
+        or any(tok in compact for tok in ("先驱石板", "先驅石板", "通用碑牌"))
+    ):
         return "Irradiated_Tablet"
 
     valid = ", ".join(s.replace("_", " ") for s in ALL_TABLET_SLUGS)
-    raise ValueError(f"Unknown Precursor Tablet {query!r}. Valid PoE2 0.5.5 tablets: {valid}.")
+    raise ValueError(f"Unknown Precursor Tablet {query!r}. Valid PoE2 tablets: {valid}.")
 
 
 def resolve_tablet_goal(goal: str) -> TabletGoal:

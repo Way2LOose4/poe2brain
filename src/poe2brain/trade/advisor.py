@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from pydantic import Field
 
-from poe2brain.config import DEFAULT_LEAGUE
+from poe2brain.config import DEFAULT_LEAGUE, normalize_league_name
 from poe2brain.models.builds import SlotStatWeights
 from poe2brain.models.common import Poe2Model
 from poe2brain.models.items import ItemRarity, ModDomain, ParsedItem
@@ -25,9 +26,11 @@ from poe2brain.trade.item_parser import (
     resolve_slot_or_category,
     resolve_trade_category,
 )
+from poe2brain.trade.ranking import budget_sort
 from poe2brain.trade.stat_matcher import (
     DISCRETE_EXACT_MIN_RE,
     build_natural_trade_query,
+    validate_trade_budget,
 )
 
 if TYPE_CHECKING:
@@ -67,7 +70,7 @@ class DumpTriageEntry(Poe2Model):
 class DumpTriageReport(Poe2Model):
     league: str = DEFAULT_LEAGUE
     total_items: int
-    total_estimated_exalted: float = 0.0
+    total_estimated_exalted: float | None = None
     total_estimated_divine: float | None = None
     counts_by_bucket: dict[str, int] = Field(default_factory=dict)
     entries: list[DumpTriageEntry] = Field(default_factory=list)
@@ -77,28 +80,16 @@ class DumpTriageReport(Poe2Model):
 def _quote_to_price_check(quote_obj: CurrencyQuote, league: str) -> PriceCheckResult:
     ex = round(quote_obj.exalted, 4)
     div = round(quote_obj.divine, 4) if quote_obj.divine is not None else None
-    dist = PriceDistribution(
-        count_total=1,
-        count_deduplicated=1,
-        count_securable=1,
-        count_whisper=0,
-        min_exalted=ex,
-        p25_exalted=ex,
-        median_exalted=ex,
-        p75_exalted=ex,
-        securable_min_exalted=ex,
-        securable_median_exalted=ex,
-    )
     return PriceCheckResult(
         league=league,
         query_id=f"economy:{quote_obj.source}:{quote_obj.id}",
         trade_url=None,
-        total_matches=1,
+        total_matches=0,
         estimated_exalted=ex,
         estimated_divine=div,
         recommended_market_value_exalted=ex,
         price_basis=f"economy:{quote_obj.source}",
-        distribution=dist,
+        distribution=PriceDistribution(),
         listings=[],
         fixer_warnings=[],
     )
@@ -122,6 +113,10 @@ def _should_route_to_economy(item: ParsedItem, roll_tolerance: float) -> bool:
         and not item.rune_sockets
         and item.name
     ):
+        if "Foil Unique" in item.raw_text or item.base_type.startswith(
+            ("Runemastered ", "Runeforged ")
+        ):
+            return False
         if not item.identified or roll_tolerance <= 0.0:
             return True
         has_variable_rolls = any(
@@ -222,7 +217,10 @@ class TradeAdvisor:
             econ = self._get_economy()
             lookup_name = item.name or item.base_type
             quote_obj = econ.get_price(lookup_name, league=league)
-            if quote_obj is not None:
+            if quote_obj is not None and (
+                item.rarity != ItemRarity.UNIQUE
+                or quote_obj.name.casefold() == lookup_name.casefold()
+            ):
                 res = _quote_to_price_check(quote_obj, league=league)
                 res.query_strategy = "economy"
                 res.matched_filters = [lookup_name]
@@ -270,6 +268,14 @@ class TradeAdvisor:
         best_res.matched_filters = list(winning_step.matched_filters)
         best_res.dropped_filters = list(winning_step.dropped_filters)
         best_res.relaxation_steps = best_step_idx
+        best_res.prefix_count = item.prefix_count
+        best_res.suffix_count = item.suffix_count
+        best_res.open_prefixes = item.open_prefixes
+        best_res.open_suffixes = item.open_suffixes
+        best_res.divine_reroll_upside = (
+            item.divine_reroll_upside if item.craft_verdict is not None else None
+        )
+        best_res.craft_verdict = item.craft_verdict
         for warn in plan.extra_warnings:
             if warn not in best_res.fixer_warnings:
                 best_res.fixer_warnings.append(warn)
@@ -286,12 +292,15 @@ class TradeAdvisor:
         min_spirit: int | None = None,
         securable_only: bool = True,
         limit: int = 10,
+        sort: str | None = None,
     ) -> PriceCheckResult:
         """
         Search official PoE2 trade for equipment/gem upgrades matching natural-language
         constraints or PoB2 `SlotStatWeights`, returning priced `TradeListing` entries
         with ready-to-evaluate `.pob_item_text` for `GetMiscCalculator()`.
         """
+        validate_trade_budget(max_price_exalted)
+        league = normalize_league_name(league)
         status = "securable" if securable_only else "available"
 
         if (
@@ -299,7 +308,7 @@ class TradeAdvisor:
             and "query" in stat_filters_or_weights
             and isinstance(stat_filters_or_weights["query"], Mapping)
         ):
-            payload = dict(stat_filters_or_weights)
+            payload = deepcopy(dict(stat_filters_or_weights))
         elif isinstance(stat_filters_or_weights, SlotStatWeights):
             cat = resolve_slot_or_category(
                 slot_or_category or stat_filters_or_weights.equipment_slot
@@ -307,7 +316,7 @@ class TradeAdvisor:
             if stat_filters_or_weights.trade2_weighted_filter and "query" in (
                 stat_filters_or_weights.trade2_weighted_filter
             ):
-                payload = dict(stat_filters_or_weights.trade2_weighted_filter)
+                payload = deepcopy(stat_filters_or_weights.trade2_weighted_filter)
             else:
                 payload = build_natural_trade_query(
                     category=cat,
@@ -327,6 +336,20 @@ class TradeAdvisor:
                 bundle=self._bundle,
             )
 
+        query = payload["query"]
+        if max_price_exalted is not None:
+            filters = query.setdefault("filters", {})
+            trade = filters.setdefault("trade_filters", {"filters": {}})["filters"]
+            price = trade.setdefault("price", {})
+            if price.get("option") not in (None, "exalted"):
+                raise ValueError("Cannot combine an Exalted cap and another currency filter.")
+            price["max"] = min(price.get("max", max_price_exalted), max_price_exalted)
+            if "sort" not in payload or isinstance(stat_filters_or_weights, SlotStatWeights):
+                payload["sort"] = budget_sort(query, bundle=self._bundle)
+        if sort is not None:
+            from poe2brain.trade.upgrade_queries import upgrade_sort
+
+            payload["sort"] = upgrade_sort(query, sort)
         return self._execute_trade2_query(
             payload, league=league, securable_only=securable_only, limit=limit
         )
@@ -373,7 +396,7 @@ class TradeAdvisor:
         - `high_variance_id_or_unveil`: Unidentified Tier 3–5 high-ilvl gear or unrevealed
           `Desecrated Prefix`/`Suffix` item awaiting Well of Souls unveil.
         - `salvage_or_vendor`: Sub-threshold items best routed to Salvage Bench, Disenchant
-          (Chance Shards), or 3-to-1 Reforging Bench rather than listing.
+          (Chance Shards), or 3-to-1 Forgemaster's Bench rather than listing.
         """
         from poe2brain.crafting.planner import _bone_family_for_base
         from poe2brain.trade.item_parser import split_multi_item_clipboard_dump
@@ -395,7 +418,7 @@ class TradeAdvisor:
 
         for idx, raw_text in enumerate(items_raw_list):
             item = parse_clipboard_item(raw_text, bundle=self._bundle)
-            stack_qty, _ = extract_stack_size(raw_text)
+            stack_qty, _ = extract_stack_size(item.raw_text)
             label = self._format_triage_label(item, stack_qty)
             trade_cat = resolve_trade_category(item, self._bundle)
 
@@ -455,12 +478,10 @@ class TradeAdvisor:
                 )
                 trade_url = pc.trade_url
                 fixer_warnings = list(pc.fixer_warnings)
-                unit_ex = (
-                    pc.recommended_market_value_exalted
-                    or pc.distribution.securable_median_exalted
-                    or pc.estimated_exalted
-                )
                 sec_min_ex = pc.distribution.securable_min_exalted
+                unit_ex = pc.distribution.securable_median_exalted or sec_min_ex
+                if not securable_only or (pc.query_id or "").startswith("economy:"):
+                    unit_ex = pc.recommended_market_value_exalted or unit_ex or pc.estimated_exalted
                 if unit_ex is not None:
                     price_source = (
                         "economy" if (pc.query_id or "").startswith("economy:") else "trade2"
@@ -574,7 +595,7 @@ class TradeAdvisor:
                     " (0 revives — 1 death bricks map!)" if item.waystone_revives == 0 else ""
                 )
                 next_step = (
-                    "Reforge 3-to-1 at the hideout Reforging Bench into a Tier 16 Waystone "
+                    "Reforge 3-to-1 at the hideout Forgemaster's Bench into a Tier 16 Waystone "
                     f"(or run if build-safe{rev_warn}); skip individual trade listing."
                 )
                 rationale = (
@@ -590,7 +611,8 @@ class TradeAdvisor:
                 ):
                     is_cheap_cat = "Catalyst" in item.base_type and unit_ex < 12.0
                     cat_tip = (
-                        " (or 3-to-1 at Reforging Bench if cheap Flesh/Carapace/Neural Catalyst)"
+                        " (or 3-to-1 at Forgemaster's Bench if cheap "
+                        "Flesh/Carapace/Neural Catalyst)"
                         if is_cheap_cat
                         else ""
                     )
@@ -663,10 +685,12 @@ class TradeAdvisor:
                 )
             )
 
-        total_div = round(total_ex_sum / div_rate, 4) if (div_rate and div_rate > 0) else None
+        complete = bool(entries) and all(e.unit_exalted is not None for e in entries)
+        total_div = round(total_ex_sum / div_rate, 4) if complete and div_rate else None
+        value = f"~{total_ex_sum:.1f} Ex" if complete else "unknown total"
         div_summary = f" ({total_div:.2f} Div)" if total_div is not None else ""
         notes = [
-            f"Triaged {len(entries)} items worth ~{total_ex_sum:.1f} Ex{div_summary}: "
+            f"Triaged {len(entries)} items, {value}{div_summary}: "
             f"{counts['sell_instant']} sell_instant, {counts['craft_finish_ev']} craft_finish_ev, "
             f"{counts['high_variance_id_or_unveil']} high_variance_id_or_unveil, "
             f"{counts['salvage_or_vendor']} salvage_or_vendor.",
@@ -676,7 +700,7 @@ class TradeAdvisor:
         return DumpTriageReport(
             league=league,
             total_items=len(entries),
-            total_estimated_exalted=round(total_ex_sum, 2),
+            total_estimated_exalted=round(total_ex_sum, 4) if complete else None,
             total_estimated_divine=total_div,
             counts_by_bucket=counts,
             entries=entries,

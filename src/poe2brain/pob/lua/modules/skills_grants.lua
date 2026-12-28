@@ -10,13 +10,21 @@ return function(ctx)
 	local methods = ctx.methods
 	local safeNum = ctx.safeNum
 
+	-- Matches upstream SkillsTab.lua:317-321: omitted `set3` defaults to false when set1 or set2 is disabled.
+	local function isGroupSet3Enabled(g)
+		if type(g) ~= "table" then
+			return false
+		end
+		return g.set3 == true or (g.set3 == nil and g.set1 ~= false and g.set2 ~= false)
+	end
+
 	local function bindImportedGrantedSkills()
 		local build = ctx.build
 		local skills = build.skillsTab
 		local groups = skills.socketGroupList
 		local grants, claimed, ambiguousNames, ambiguousSeen = {}, {}, {}, {}
 		for _, group in ipairs(groups) do
-			if (group.sourceItem or group.sourceNode) and #group.gemList == 1 then
+			if (group.sourceItem or group.sourceNode or group.source == "Default Attack") and #group.gemList == 1 then
 				local name = group.gemList[1].nameSpec
 				grants[name] = grants[name] or {}
 				table.insert(grants[name], group)
@@ -33,11 +41,16 @@ return function(ctx)
 			local effect = gem and data.skills[gem.skillId]
 			if not group.source and gem and grants[gem.nameSpec] then
 				local explicitSlotMatch = group.slot ~= nil
-				if not gem.skillId or explicitSlotMatch or (effect and (effect.fromItem or effect.fromTree)) then
+				-- Some 1.0 default attacks and ascendancy grants lack fromItem/fromTree.
+				-- Tier-zero planner gems still have an exact skill ID to match below.
+				local grantedGem = gem.skillId and gem.gemData and gem.gemData.Tier == 0
+				if not gem.skillId or explicitSlotMatch or grantedGem or (effect and (effect.fromItem or effect.fromTree)) then
 					local matched, isAmbiguous = nil, false
 					for _, source in ipairs(grants[gem.nameSpec]) do
 						if (not gem.skillId or gem.skillId == source.gemList[1].skillId) and (not group.slot or group.slot == source.slot)
-							and ((group.set1 ~= false and source.set1 ~= false) or (group.set2 ~= false and source.set2 ~= false)) then
+							and ((group.set1 ~= false and source.set1 ~= false)
+								or (group.set2 ~= false and source.set2 ~= false)
+								or (isGroupSet3Enabled(group) and isGroupSet3Enabled(source))) then
 							if matched then
 								isAmbiguous = true
 								break
@@ -157,14 +170,25 @@ return function(ctx)
 		local wsLabel = "Both"
 		if build and build.skillsTab and group and type(build.skillsTab.GetSocketGroupWeaponSetLabel) == "function" then
 			local okWs, lbl = pcall(build.skillsTab.GetSocketGroupWeaponSetLabel, build.skillsTab, group)
-			if okWs and (lbl == "Set 1" or lbl == "Set 2") then
+			if okWs and type(lbl) == "string" and lbl ~= "" then
 				wsLabel = lbl
 			end
 		elseif group then
-			if group.set1 == false and group.set2 ~= false then
-				wsLabel = "Set 2"
-			elseif group.set2 == false and group.set1 ~= false then
+			local s1 = group.set1 ~= false
+			local s2 = group.set2 ~= false
+			local s3 = isGroupSet3Enabled(group)
+			if s1 and not s2 and not s3 then
 				wsLabel = "Set 1"
+			elseif s2 and not s1 and not s3 then
+				wsLabel = "Set 2"
+			elseif s3 and not s1 and not s2 then
+				wsLabel = "Set 3"
+			elseif s1 and s2 and not s3 then
+				wsLabel = "Sets 1, 2"
+			elseif s1 and s3 and not s2 then
+				wsLabel = "Sets 1, 3"
+			elseif s2 and s3 and not s1 then
+				wsLabel = "Sets 2, 3"
 			end
 		end
 		return wsLabel
@@ -506,6 +530,7 @@ return function(ctx)
 					skillId = gem.skillId or (granted and granted.id) or dkjson.null,
 					isSupport = (granted and granted.support) == true,
 					level = tonumber(gem.level) or 1,
+					requiredLevel = gem.reqLevel or dkjson.null,
 					quality = tonumber(gem.quality) or 0,
 					enabled = gem.enabled ~= false,
 				}
@@ -522,12 +547,14 @@ return function(ctx)
 			groups[#groups + 1] = {
 				index = idx,
 				label = group.label or "",
+				groupCount = group.groupCount or dkjson.null,
 				slot = group.slot or dkjson.null,
 				sourceItemName = (group.sourceItem and group.sourceItem.name) or dkjson.null,
 				enabled = group.enabled ~= false,
 				weaponSet = wsLabel,
 				weaponSet1 = group.set1 ~= false,
 				weaponSet2 = group.set2 ~= false,
+				weaponSet3 = isGroupSet3Enabled(group),
 				weaponSetLocked = wsLocked,
 				includeInFullDPS = group.includeInFullDPS == true,
 				isMainSkill = (build.mainSocketGroup == idx),
@@ -556,27 +583,38 @@ return function(ctx)
 			skillGroupConfirmed = meta.confirmed or false,
 			sourceSocketGroup = meta.sourceSocketGroup or build.mainSocketGroup,
 			unresolvedEquipment = meta.unresolvedEquipment or {},
+			unresolvedSkills = meta.unresolvedSkills or {},
 			unplacedChakraRunes = meta.unplacedChakraRunes or {},
 			filledChakraSlots = filledChakra,
 			emptyChakraSlots = emptyChakra,
 			ambiguousGrantedSkills = meta.ambiguousGrantedSkills or {},
-			itemTabWeaponSet = build.itemsTab.activeItemSet.useSecondWeaponSet and 2 or 1,
+			itemTabWeaponSet = ctx.getActiveWeaponSet(build),
 			socketGroups = groups,
 			spiritReservations = extractSpiritReservations(),
 		}
 	end
 
-	local function selectImportedSkillGroup(index)
+	local function selectImportedSkillGroup(index, active)
 		local build = ctx.build
 		local group = build.skillsTab.socketGroupList[index]
 		if not group or group.enabled == false or not group.displaySkillList or #group.displaySkillList == 0 then
 			error("Choose an enabled skill group from skill_groups (requested " .. tostring(index) .. ")", 0)
 		end
+		if active then
+			if not group.displaySkillList[active] then
+				error("Unknown active skill " .. active .. " in group " .. index, 0)
+			end
+			group.mainActiveSkill = active
+			group.mainActiveSkillCalcs = active
+		end
 		local saved = build.savers.Poe2Brain
 		ctx.rememberSourceSkillGroup(saved and saved.sourceSocketGroup or build.mainSocketGroup, true)
 		build.mainSocketGroup = index
+		-- Full DPS also consults the item tab for skills shared between sets.
+		local weaponSet = build.skillsTab:GetSocketGroupWeaponSet(group)
+		ctx.setActiveWeaponSet(build, weaponSet)
 		ctx.refreshBuild()
-		if (ctx.extractStatsTable().EffectiveDPS or 0) <= 0 and #group.displaySkillList > 1 then
+		if not active and (ctx.extractStatsTable().EffectiveDPS or 0) <= 0 and #group.displaySkillList > 1 then
 			local origMainActive = group.mainActiveSkill or 1
 			local bestSub, bestSubDps = origMainActive, 0
 			for subIdx = 1, #group.displaySkillList do
@@ -593,44 +631,51 @@ return function(ctx)
 			group.mainActiveSkillCalcs = bestSub
 			ctx.refreshBuild()
 		end
+		if ctx.build.calcsTab.mainEnv.weaponSet ~= weaponSet then
+			error("PoB2 could not calculate weapon set " .. weaponSet .. " for group " .. index, 0)
+		end
 		if ctx.build.calcsTab.mainEnv.mainSocketGroup ~= index then
 			error("PoB2 could not calculate the requested skill group " .. tostring(index), 0)
 		end
 	end
 
-	local function autoResolveMainSocketGroupIfZeroDps()
+	local function resolveImportedSkillGroup(damageSkills)
 		local build = ctx.build
-		if not build or not build.skillsTab or not build.calcsTab then
-			return
+		local current = ctx.extractStatsTable()
+		-- An explicitly selected minion has its own damage output.
+		if (current.MinionSkillDPS or 0) > 0 then return end
+
+		local groups = build.skillsTab.socketGroupList
+		local main = groups[build.mainSocketGroup]
+		if not main then return end
+		local function candidate(group)
+			local active = group.enabled and group.displaySkillList[group.mainActiveSkill or 1]
+			if active then
+				return damageSkills[active.activeEffect.srcInstance.nameSpec]
+			end
 		end
-		local curStats = ctx.extractStatsTable()
-		if (curStats.EffectiveDPS or 0) > 0 then
-			return
-		end
-		local groups = build.skillsTab.socketGroupList or {}
-		if #groups <= 1 then
-			return
-		end
-		local okCalc, calcFunc = pcall(function()
-			return build.calcsTab:GetMiscCalculator()
-		end)
-		if not okCalc or type(calcFunc) ~= "function" then
-			return
-		end
-		local bestIdx = nil
-		local bestDps = 0
-		for idx, grp in ipairs(groups) do
-			if grp and grp.enabled ~= false and grp.source ~= "Explode" and type(grp.gemList) == "table" and #grp.gemList > 0 then
-				local okRun, candOut = pcall(calcFunc, { mainSocketGroup = idx })
-				if okRun and type(candOut) == "table" then
-					local st = ctx.extractStatsTable(candOut)
-					local d = tonumber(st.EffectiveDPS) or 0
-					if d > bestDps then
-						bestDps = d
-						bestIdx = idx
-					end
+		if candidate(main) and current.PlayerSkillDPS > 0 then return end
+
+		-- FullDPS sums all included groups, even for a zero-DPS main skill.
+		local calc = build.calcsTab:GetMiscCalculator()
+		local bestIdx, bestDps = nil, 0
+		for idx, group in ipairs(groups) do
+			local selected = candidate(group)
+			if selected ~= nil then
+				local ok, out = pcall(calc, { mainSocketGroup = idx }, false)
+				local dps = ok and safeNum(out[ctx.actorDpsStat(out)], 0) or 0
+				if selected and dps > 0 then
+					bestIdx = idx
+					break
+				elseif dps > bestDps then
+					bestIdx, bestDps = idx, dps
 				end
 			end
+		end
+		-- PoB needs a socket index even if the export only contained utility gems.
+		-- Keep explicit item/passive grants inspectable on standalone grant imports.
+		if not bestIdx and not (main.source and #groups == 1) then
+			main.noDamageSkill = true
 		end
 		if bestIdx and bestIdx ~= build.mainSocketGroup then
 			if not (build.savers.Poe2Brain and build.savers.Poe2Brain.sourceSocketGroup) then
@@ -696,6 +741,98 @@ return function(ctx)
 		}
 	end
 
+	local function checkedSupport(slot, groupIndex, name, supportSlot)
+		local result = methods.list_valid_supports({
+			slot = slot, groupIndex = groupIndex, checkSupport = name, gemSlot = supportSlot,
+		})
+		local check = result.supportCheck
+		if not check.compatible then
+			error(check.name .. " (" .. check.status .. "): " .. check.failed_requirement .. " " .. check.fix, 0)
+		end
+		if not supportSlot and result.supportsFull then
+			error("Skill group " .. groupIndex .. " is full. Replace or remove a support first.", 0)
+		end
+		return ctx.build.data.gems[result.checkedGemId]
+	end
+
+	local function findSocketedGem(group, edit)
+		local query = edit.gem:lower()
+		local index, supportSlot
+		local ordinal = 0
+		for i, gem in ipairs(group.gemList) do
+			local gd = gem.gemData
+			local support = gd and gd.grantedEffect.support
+			if support then ordinal = ordinal + 1 end
+			if (gd and gd.name:lower() == query) or gem.nameSpec:lower() == query then
+				if index then
+					error("Ambiguous gem '" .. edit.gem .. "' in skill group " .. edit.skill_group, 0)
+				end
+				index = i
+				if support then supportSlot = ordinal end
+			end
+		end
+		if not index then
+			error("Gem '" .. edit.gem .. "' not found in skill group " .. edit.skill_group, 0)
+		end
+		return index, supportSlot
+	end
+
+	-- The what-if scratch slot owns these edits. Only the final apply pushes user history.
+	methods.edit_gems = function(params)
+		local slot = ctx.normalizeSlotName(params, "slot")
+		local entry = ctx.ensureSlot(slot, false)
+		local skills = ctx.build.skillsTab
+		for n, edit in ipairs(params.edits) do
+			local group = skills.socketGroupList[edit.skill_group]
+			if not group then error("Unknown skill group " .. edit.skill_group, 0) end
+			local gems = group.gemList
+			local index, supportSlot
+			if edit.op ~= "add_support" then
+				index, supportSlot = findSocketedGem(group, edit)
+			end
+			if edit.op == "remove" then
+				table.remove(gems, index)
+			elseif edit.op == "set" then
+				local gem = gems[index]
+				if edit.enabled and not gem.enabled and supportSlot then
+					checkedSupport(slot, edit.skill_group, gem.gemData.id, supportSlot)
+				end
+				if edit.set1 ~= nil or edit.set2 ~= nil or edit.set3 ~= nil then
+					if skills:IsSocketGroupWeaponSetLocked(group) then
+						error("Weapon set is locked for skill group " .. edit.skill_group, 0)
+					end
+					group.set3 = isGroupSet3Enabled(group)
+					for _, key in ipairs({ "set1", "set2", "set3" }) do
+						if edit[key] ~= nil then group[key] = edit[key] end
+					end
+					if group.set1 == false and group.set2 == false and not group.set3 then
+						error("Select a weapon set for skill group " .. edit.skill_group, 0)
+					end
+				end
+				if edit.level then gem.level = edit.level end
+				if edit.quality then gem.quality = edit.quality end
+				if edit.enabled ~= nil then gem.enabled = edit.enabled end
+			else
+				if edit.op == "replace_support" and not supportSlot then
+					error(edit.gem .. " is not a support gem", 0)
+				end
+				local gd = checkedSupport(slot, edit.skill_group, edit.support or edit.gem, supportSlot)
+				gems[index or #gems + 1] = {
+					gemId = gd.id, level = skills:ProcessGemLevel(gd), quality = 0,
+					count = 1, enabled = true, enableGlobal1 = true, enableGlobal2 = true,
+				}
+			end
+			skills:ProcessSocketGroup(group)
+			if edit.level and gems[index].level ~= edit.level then
+				error("Invalid level " .. edit.level .. " for " .. edit.gem, 0)
+			end
+			-- Later support checks need the updated active skill and attributes.
+			if n < #params.edits then ctx.refreshBuild() end
+		end
+		ctx.finalizeSlotMutation(entry)
+		return { ok = true }
+	end
+
 	methods.copy_main_skill_from_slot = function(params)
 		if not params or not params.source then
 			error("params.source is required", 0)
@@ -745,5 +882,5 @@ return function(ctx)
 	ctx.extractSpiritReservations = extractSpiritReservations
 	ctx.extractSkillsInfo = extractSkillsInfo
 	ctx.selectImportedSkillGroup = selectImportedSkillGroup
-	ctx.autoResolveMainSocketGroupIfZeroDps = autoResolveMainSocketGroupIfZeroDps
+	ctx.resolveImportedSkillGroup = resolveImportedSkillGroup
 end

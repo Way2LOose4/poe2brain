@@ -39,7 +39,9 @@ def _gz_bytes(payload: dict[str, Any]) -> bytes:
 
 def test_gitcode_release_mirror_priority_for_own_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POE2BRAIN_GITHUB_MIRROR", raising=False)
-    gh_asset = "https://github.com/lifan-builds/poe2brain/releases/download/market-data/manifest.json"
+    gh_asset = (
+        "https://github.com/lifan-builds/poe2brain/releases/download/market-data/manifest.json"
+    )
     expected_gc = (
         "https://gitcode.com/lifan-builds/poe2brain/releases/download/market-data/manifest.json"
     )
@@ -179,7 +181,7 @@ def test_economy_stash_item_overview_and_remote_bundle_sync(tmp_path: Path) -> N
     slice_sha = hashlib.sha256(gz_slice).hexdigest()
     manifest = {
         "schema_version": 1,
-        "patch": "0.5.5",
+        "patch": "1.0.0",
         "updated_at": "2026-11-30T01:00:00Z",
         "slices": [
             {
@@ -223,14 +225,17 @@ def test_economy_stash_item_overview_and_remote_bundle_sync(tmp_path: Path) -> N
         bundle_http.close()
 
 
-def test_sync_build_index_skips_closed_ninja_urls_and_exports_multimode(tmp_path: Path) -> None:
+def test_sync_build_index_skips_closed_ninja_urls_and_exports_multimode(
+    tmp_path: Path, monkeypatch
+) -> None:
     import sync_build_index as sbi
 
+    monkeypatch.setattr(sbi.NinjaBuildsService, "_cached_get_json", lambda *a, **kw: {})
     assert sbi._is_closed_batch_build_url("https://poe.ninja/poe2/builds/char/a/b") is True
     assert sbi._is_closed_batch_build_url("https://pobb.in/abc123") is False
     assert sbi._is_closed_batch_build_url("https://poe2db.tw/pob/xyz789") is False
 
-    fixture_xml = (REPO_ROOT / "benchmarks" / "fixtures" / "amazon_ice_shot_0_5_5.xml").read_text(
+    fixture_xml = (REPO_ROOT / "benchmarks" / "fixtures" / "amazon_ice_shot.xml").read_text(
         encoding="utf-8"
     )
     feed_file = tmp_path / "submissions.json"
@@ -280,6 +285,35 @@ def test_sync_build_index_skips_closed_ninja_urls_and_exports_multimode(tmp_path
     assert {b["mode"] for b in web_builds["builds"]} == {"sc_trade", "hc_trade"}
 
 
+@pytest.mark.parametrize("source,expect_drift", [("direct-datc64", False), ("repoe", True)])
+def test_repoe_update_only_triggers_rebuild_for_consumers(
+    monkeypatch: pytest.MonkeyPatch, source: str, expect_drift: bool
+) -> None:
+    import check_upstreams as cu
+
+    meta = {"source_pipeline": source, "generated_at": "2026-12-12T22:05:35Z"}
+    monkeypatch.setattr(cu, "read_sqlite_meta", lambda: meta)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = {}
+        if "/repoe-fork/" in request.url.path:
+            payload = {
+                "sha": "7e93110c83",
+                "commit": {"committer": {"date": "2026-12-13T08:51:32Z"}},
+            }
+        return httpx.Response(200, json=payload)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond))
+    )
+    report = cu.check_upstreams()
+    assert report["drift_detected"] is report["gamedata_drift"] is expect_drift
+    assert (
+        "Informational (direct-datc64)" in cu.format_upstream_markdown(report)
+    ) is not expect_drift
+
+
 def test_canary_and_upstream_markdown_formatters() -> None:
     import check_upstreams as cu
     import run_canary as rc
@@ -308,7 +342,7 @@ def test_canary_and_upstream_markdown_formatters() -> None:
     up_md = cu.format_upstream_markdown(
         {
             "checked_at": "2026-11-30T01:00:00Z",
-            "patch": "0.5.5",
+            "patch": "1.0.0",
             "default_league": "Forbidden Rites",
             "detected_active_league": "Forbidden Rites",
             "drift_detected": True,
@@ -326,6 +360,7 @@ def test_canary_and_upstream_markdown_formatters() -> None:
                     "changed": False,
                 },
                 "repoe": {
+                    "used_by_build": True,
                     "db_generated_at": "2026-11-30T00:00:00Z",
                     "latest_sha": "4eb0262760c8",
                     "latest_date": "2026-11-29T13:42:38Z",
@@ -339,71 +374,33 @@ def test_canary_and_upstream_markdown_formatters() -> None:
     assert "+39" in up_md
 
 
-def test_publish_gitcode_release_deletes_stale_assets_and_verifies_sha256(
-    tmp_path: Path,
-) -> None:
+def test_publish_gitcode_release_replaces_attachments_by_name(tmp_path: Path) -> None:
     import publish_gitcode_release as pgr
 
     web_file = tmp_path / "web_builds.json"
-    web_bytes = b'{"updated_at":"2026-12-04T23:55:00Z","builds":[]}\n'
-    web_file.write_bytes(web_bytes)
-    new_web_sha = hashlib.sha256(web_bytes).hexdigest()
-
     manifest_file = tmp_path / "manifest.json"
-    manifest_bytes = b'{"updated_at":"2026-12-04T23:55:00Z"}\n'
-    manifest_file.write_bytes(manifest_bytes)
-    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-
-    state: dict[str, Any] = {
-        "assets": [
-            {
-                "name": "build-index.zip",
-                "type": "source",
-                "browser_download_url": "https://raw.gitcode.com/lifan-builds/poe2brain/archive/refs/heads/build-index.zip",
-            },
-            {
-                "id": 379473,
-                "name": "web_builds.json",
-                "type": "attach",
-                "size": 12,
-                "digest": "sha256:" + ("0" * 64),
-            },
-            {
-                "id": 379470,
-                "name": "manifest.json",
-                "type": "attach",
-                "size": len(manifest_bytes),
-                "digest": f"sha256:{manifest_sha}",
-            },
-        ],
-        "pending_web_asset": None,
-        "verify_polls_after_put": 0,
-    }
+    web_file.write_bytes(b'{"builds":[]}')
+    manifest_file.write_bytes(b'{"version":1}')
+    assets = [
+        {"id": 1, "name": "web_builds.json", "type": "source"},
+        {"id": 2, "name": "web_builds.json", "type": "attach"},
+        {"id": 3, "name": "web_builds.json"},
+        {"id": 4, "name": "unrelated.json", "type": "attach"},
+    ]
     events: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
         path = request.url.path
         if request.method == "GET" and path.endswith("/releases/tags/build-index"):
             assert request.headers.get("PRIVATE-TOKEN") == "tok-secret"
-            if state["pending_web_asset"] is not None:
-                state["verify_polls_after_put"] += 1
-                # Simulate brief Huawei OBS x-obs-callback delay on first verification poll
-                if state["verify_polls_after_put"] >= 2:
-                    state["assets"].append(state["pending_web_asset"])
-                    state["pending_web_asset"] = None
-            return httpx.Response(200, json={"tag_name": "build-index", "assets": state["assets"]})
-
+            events.append("GET")
+            return httpx.Response(200, json={"tag_name": "build-index", "assets": assets})
         if request.method == "PATCH" and path.endswith("/releases/build-index"):
             events.append("PATCH")
-            return httpx.Response(200, json={"tag_name": "build-index", "assets": state["assets"]})
-
+            return httpx.Response(200, json={"tag_name": "build-index"})
         if request.method == "DELETE" and "/releases/build-index/attach_files/" in path:
-            attach_id = int(path.rsplit("/", 1)[-1])
-            events.append(f"DELETE:{attach_id}")
-            state["assets"] = [a for a in state["assets"] if a.get("id") != attach_id]
+            events.append(f"DELETE:{path.rsplit('/', 1)[-1]}")
             return httpx.Response(204)
-
         if request.method == "GET" and path.endswith("/releases/build-index/upload_url"):
             fname = request.url.params["file_name"]
             events.append(f"UPLOAD_URL:{fname}")
@@ -411,29 +408,17 @@ def test_publish_gitcode_release_deletes_stale_assets_and_verifies_sha256(
                 200,
                 json={
                     "url": f"https://obs.example.invalid/releases/new_uuid/{fname}",
-                    "headers": {
-                        "Content-Type": "application/octet-stream",
-                        "x-obs-callback": "cb-token",
-                    },
+                    "headers": {"x-obs-callback": "cb-token"},
                 },
             )
-
-        if request.method == "PUT" and url.startswith("https://obs.example.invalid/"):
+        if request.method == "PUT" and request.url.host == "obs.example.invalid":
             assert "PRIVATE-TOKEN" not in request.headers
-            assert request.headers.get("x-obs-callback") == "cb-token"
+            assert request.headers["x-obs-callback"] == "cb-token"
             fname = path.rsplit("/", 1)[-1]
+            assert request.content == (tmp_path / fname).read_bytes()
             events.append(f"PUT:{fname}")
-            digest = hashlib.sha256(request.content).hexdigest()
-            state["pending_web_asset"] = {
-                "id": 999001,
-                "name": fname,
-                "type": "attach",
-                "size": len(request.content),
-                "digest": f"sha256:{digest}",
-            }
             return httpx.Response(200)
-
-        raise AssertionError(f"Unexpected request: {request.method} {url}")
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         urls = pgr.publish_gitcode_release(
@@ -444,55 +429,44 @@ def test_publish_gitcode_release_deletes_stale_assets_and_verifies_sha256(
             files=[web_file, manifest_file],
             prerelease=True,
             client=client,
-            verify_poll_delays=(0.0, 0.0),
         )
 
     assert events == [
+        "GET",
         "PATCH",
-        "DELETE:379473",
+        "DELETE:2",
+        "DELETE:3",
         "UPLOAD_URL:web_builds.json",
         "PUT:web_builds.json",
+        "UPLOAD_URL:manifest.json",
+        "PUT:manifest.json",
     ]
     assert urls == [
         "https://gitcode.com/lifan-builds/poe2brain/releases/download/build-index/web_builds.json",
         "https://gitcode.com/lifan-builds/poe2brain/releases/download/build-index/manifest.json",
     ]
-    final_web = next(a for a in state["assets"] if a.get("name") == "web_builds.json")
-    assert final_web["id"] == 999001
-    assert final_web["digest"] == f"sha256:{new_web_sha}"
 
 
-def test_publish_gitcode_release_raises_when_post_upload_digest_stays_stale(
-    tmp_path: Path,
-) -> None:
+def test_publish_gitcode_release_raises_on_failed_upload(tmp_path: Path) -> None:
     import publish_gitcode_release as pgr
 
     web_file = tmp_path / "web_builds.json"
-    web_file.write_bytes(b'{"updated_at":"2026-12-04T23:55:00Z"}\n')
-    stale_asset = {
-        "id": 379473,
-        "name": "web_builds.json",
-        "type": "attach",
-        "size": 38,
-        "digest": "sha256:" + ("f" * 64),
-    }
+    web_file.write_bytes(b'{"builds":[]}')
 
-    def stale_handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.method == "GET" and path.endswith("/releases/tags/build-index"):
-            return httpx.Response(200, json={"tag_name": "build-index", "assets": [stale_asset]})
-        if request.method == "PATCH" and path.endswith("/releases/build-index"):
-            return httpx.Response(200, json={"tag_name": "build-index", "assets": [stale_asset]})
-        if request.method == "DELETE":
-            return httpx.Response(204)
+            return httpx.Response(404)
+        if request.method == "POST" and path.endswith("/releases"):
+            return httpx.Response(201, json={"tag_name": "build-index"})
         if request.method == "GET" and path.endswith("/upload_url"):
             return httpx.Response(200, json={"url": "https://obs.example.invalid/web_builds.json"})
         if request.method == "PUT":
-            return httpx.Response(200)
+            return httpx.Response(500)
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
-    with httpx.Client(transport=httpx.MockTransport(stale_handler)) as client:
-        with pytest.raises(RuntimeError, match="post-upload asset verification failed.*web_builds"):
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match="500") as error:
             pgr.publish_gitcode_release(
                 token="tok-secret",
                 tag="build-index",
@@ -500,5 +474,228 @@ def test_publish_gitcode_release_raises_when_post_upload_digest_stays_stale(
                 notes="notes",
                 files=[web_file],
                 client=client,
-                verify_poll_delays=(0.0,),
             )
+        assert error.value.request.method == "PUT"
+
+
+def _make_canary_mock_client(
+    *,
+    leagues_payload: list[dict[str, str]],
+    stash_payload: dict[str, Any],
+    exchange_payload: dict[str, Any] | None = None,
+    scout_status: int = 200,
+) -> Poe2HttpClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/economy/leagues" in url:
+            return httpx.Response(200, json=leagues_payload)
+        if "/economy/exchange/current/overview" in url:
+            if exchange_payload is not None:
+                return httpx.Response(200, json=exchange_payload)
+            return httpx.Response(
+                200,
+                json={
+                    "core": {"rates": {"exalted": 1500}},
+                    "lines": [{"id": f"cur-{i}"} for i in range(6)],
+                },
+            )
+        if "/economy/stash/current/item/overview" in url:
+            assert request.url.params["type"] == "UniqueWeapons"
+            return httpx.Response(200, json=stash_payload)
+        if "/ReferenceCurrencies" in url:
+            return httpx.Response(scout_status, json=[{"apiId": "exalted"}])
+        if "NeverSink" in url or ".filter" in url:
+            return httpx.Response(200, text="Show\n" + ("# filter line\n" * 100))
+        if "/api/version" in url:
+            return httpx.Response(
+                200, json={"latest_version": "0.4.2", "latest_poe2_patch": "1.0.0"}
+            )
+        if "api.gitcode.com" in url:
+            return httpx.Response(200, json=[])
+        if "manifest.json" in url:
+            return httpx.Response(200, json={"updated_at": "2026-12-09T00:00:00Z"})
+        if "poe2db.tw/cn" in url:
+            return httpx.Response(200, text="<html>GemEffects</html>")
+        raise AssertionError(f"Unexpected canary URL: {url}")
+
+    return Poe2HttpClient(sync_transport=httpx.MockTransport(handler))
+
+
+def test_canary_distinguishes_launch_data_gaps_from_exchange_schema_errors() -> None:
+    import run_canary as rc
+
+    league = "Conquerors of Wraeclast"
+    for payload, expected in [({"lines": []}, "Empty Currency"), ({}, "Malformed exchange")]:
+        client = _make_canary_mock_client(
+            leagues_payload=[{"id": league}],
+            exchange_payload=payload,
+            stash_payload={"lines": []},
+            scout_status=400,
+        )
+        try:
+            report = rc.run_canary_checks(http_client=client)
+        finally:
+            client.close()
+        assert report["detected_league"] == league
+        assert not report["ok"] and report["required_passed"] == 3
+        exchange, stash, scout = [c for c in report["checks"] if c["required"] and not c["ok"]]
+        assert expected in exchange["detail"]
+        assert "Empty UniqueWeapons" in stash["detail"]
+        assert scout["status_code"] == 400 and league in scout["detail"]
+
+
+def test_canary_accepts_priced_unique_weapons_in_active_league() -> None:
+    import run_canary as rc
+
+    client = _make_canary_mock_client(
+        leagues_payload=[{"id": "Conquerors of Wraeclast"}],
+        stash_payload={"lines": [{"name": "Widowhail"}]},
+    )
+    try:
+        report = rc.run_canary_checks(http_client=client)
+    finally:
+        client.close()
+    stash = next(c for c in report["checks"] if "UniqueWeapons" in c["name"])
+    assert stash["required"] and stash["ok"]
+    assert report["ok"]
+
+
+def test_canary_allows_empty_stash_lines_only_during_permanent_inter_league() -> None:
+    import run_canary as rc
+
+    c_std = _make_canary_mock_client(
+        leagues_payload=[{"id": "Standard", "name": "Standard"}],
+        stash_payload={"lines": []},
+    )
+    try:
+        rep_std = rc.run_canary_checks(http_client=c_std)
+    finally:
+        c_std.close()
+    assert rep_std["ok"] is True
+    assert rep_std["detected_league"] == "Standard"
+    stash_std = next(c for c in rep_std["checks"] if "UniqueWeapons" in c["name"])
+    assert stash_std["ok"] is True
+    assert "inter-league permanent" in stash_std["detail"]
+
+    c_active = _make_canary_mock_client(
+        leagues_payload=[{"id": "Conquerors of Wraeclast", "name": "Conquerors of Wraeclast"}],
+        stash_payload={"lines": []},
+    )
+    try:
+        rep_active = rc.run_canary_checks(http_client=c_active)
+    finally:
+        c_active.close()
+    assert rep_active["ok"] is False
+    stash_active = next(c for c in rep_active["checks"] if "UniqueWeapons" in c["name"])
+    assert stash_active["ok"] is False
+    assert "Empty UniqueWeapons lines" in stash_active["detail"]
+
+    c_bad = _make_canary_mock_client(
+        leagues_payload=[{"id": "Standard", "name": "Standard"}],
+        stash_payload={"error": "schema changed"},
+    )
+    try:
+        rep_bad = rc.run_canary_checks(http_client=c_bad)
+    finally:
+        c_bad.close()
+    assert rep_bad["ok"] is False
+    stash_bad = next(c for c in rep_bad["checks"] if "UniqueWeapons" in c["name"])
+    assert stash_bad["ok"] is False
+    assert "Malformed UniqueWeapons payload" in stash_bad["detail"]
+
+
+def test_rolling_index_recovers_prior_family_from_rows(tmp_path: Path, monkeypatch) -> None:
+    import sync_build_index as sbi
+
+    monkeypatch.delenv("GGG_OAUTH_CLIENT_ID", raising=False)
+    previous = tmp_path / "previous"
+    expected = {"sc_trade": "Forbidden Rites", "hc_ssf": "HC SSF Forbidden Rites"}
+    for mode, name in expected.items():
+        sbi.write_gzip_json(
+            previous / f"builds_{mode}.json.gz",
+            {
+                "league": "Conquerors of Wraeclast",
+                "league_slug": "forbiddenrites",
+                "mode": mode,
+                "builds": [{"account": "a", "character": "c", "league": name}],
+            },
+        )
+    for out in (tmp_path / "first", tmp_path / "second"):
+        manifest = json.loads(
+            sbi.sync_build_index(
+                league="Conquerors of Wraeclast",
+                previous_dir=previous,
+                out_dir=out,
+                skip_pob_audit=True,
+            ).read_text()
+        )
+        assert {s["mode"]: s["league"] for s in manifest["slices"]} == expected
+        for entry in manifest["slices"]:
+            data = (out / entry["asset"]).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+            payload = json.loads(gzip.decompress(data))
+            assert payload["league"] == payload["builds"][0]["league"] == entry["league"]
+        assert not (out / "web_builds.json").exists()
+        previous = out
+
+
+def test_current_league_curated_guide_sync_with_historical_index(tmp_path, monkeypatch):
+    import sync_build_index as sbi
+
+    from poe2brain.ninja import NinjaBuildsService
+
+    monkeypatch.delenv("GGG_OAUTH_CLIENT_ID", raising=False)
+    previous, out = tmp_path / "previous", tmp_path / "index"
+    sbi.write_gzip_json(
+        previous / "builds_old.json.gz",
+        {
+            "league": "Forbidden Rites",
+            "mode": "sc_trade",
+            "builds": [{"account": "old", "character": "old", "league": "Forbidden Rites"}],
+        },
+    )
+    xml = (REPO_ROOT / "benchmarks/fixtures/amazon_ice_shot.xml").read_text()
+
+    def guide(self, url):
+        assert url.startswith("https://poe2brain.clifan.com/guides/")
+        return httpx.Response(200, text=xml, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(Poe2HttpClient, "get_response", guide)
+    monkeypatch.setattr(NinjaBuildsService, "_cached_get_json", lambda *a, **kw: {})
+    manifest = sbi.sync_build_index(
+        league="conquerorsofwraeclast",
+        previous_dir=previous,
+        out_dir=out,
+        skip_pob_audit=True,
+        community_feeds=[str(SCRIPTS_DIR / "curated_builds.json")],
+    )
+    data = json.loads(manifest.read_text())
+    assert {s["league_slug"]: s["build_count"] for s in data["slices"]} == {
+        "forbiddenrites": 1,
+        "conquerorsofwraeclast": 2,
+    }
+    current = next(s for s in data["slices"] if s["league_slug"] == "conquerorsofwraeclast")
+
+    def serve(req):
+        if req.url.path == "/manifest.json":
+            return httpx.Response(200, json=data)
+        assert req.url.path == "/" + current["asset"]
+        return httpx.Response(200, content=(out / current["asset"]).read_bytes())
+
+    client = Poe2HttpClient(sync_transport=httpx.MockTransport(serve))
+    with NinjaBuildsService(
+        http_client=client,
+        cache_dir=tmp_path / "cache",
+        index_manifest_url="https://example.test/manifest.json",
+    ) as service:
+        missing = service.sync_build_index("conquerorsofwraeclasthc")
+        assert missing.status == "unavailable" and missing.synced_builds == 0
+        assert "hc_trade" in missing.notes[0]
+        report = service.sync_build_index("conquerorsofwraeclast")
+        assert report.synced_builds == report.total_store_builds == 2
+        assert service.sync_build_index("Conquerors of Wraeclast").status == "cached_fresh"
+        del current["league_slug"]
+        assert (
+            service.sync_build_index("conquerorsofwraeclast", force_refresh=True).synced_builds == 2
+        )
+    client.close()

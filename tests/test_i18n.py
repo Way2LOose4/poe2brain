@@ -51,8 +51,8 @@ def test_locale_catalog_is_cached_and_populated() -> None:
     assert isinstance(cat1, LocaleCatalog)
     assert cat1 is cat2
 
-    assert len(cat1.build_names["class"]) == 8
-    assert len(cat1.build_names["ascendancy"]) == 23
+    assert len(cat1.build_names["class"]) == 10
+    assert len(cat1.build_names["ascendancy"]) == 27
     assert len(cat1.item_modifier_templates) > 500
     assert len(cat1.uniques_by_name) > 400
     assert len(cat1.dds_to_bases) > 500
@@ -208,6 +208,29 @@ def test_multiline_modifier_normalization_and_facade_exports() -> None:
         assert hasattr(pob_cn, sym)
 
 
+def test_conquerors_trade2_cn_names_modifiers_and_instills() -> None:
+    from poe2brain.trade.link_builder import search_trade_stats
+
+    for en, cn in (("Hinekora's Will", "辛格拉的旨意"), ("Pale Sovereign's Demand", "苍白王谕")):
+        assert resolve_entity(cn, category="unique") == en
+        assert resolve_entity(en, category="unique", target_locale="zh-CN") == cn
+    assert canonical_item_modifier("3 把埋藏之刃上限") == "3 to Buried Blade Limit"
+    assert search_trade_stats("陷阱有 #% 溢出几率重新武装")[0].trade_ids == [
+        "explicit.stat_138409382"
+    ]
+    assert search_trade_stats("陷阱有#%滿溢機率會於觸發後再次武裝")[0].trade_ids == [
+        "explicit.stat_138409382"
+    ]
+    assert search_trade_stats("匕首技能有 #% 的几率使发射的投射物数量翻倍")[0].trade_ids == [
+        "explicit.stat_1441405520"
+    ]
+    assert search_trade_stats("配置 巨剑", domain="enchant")[0].option_value == 10048
+    assert resolve_entity("穿刺之刃", category="skill") == "Impaling Blade"
+    assert resolve_entity("月华碎影", category="skill") == "Moonbeam"
+    assert get_locale_catalog().gem_zh_to_en["月华碎影"] == "Moonbeams"
+    assert "enchant.stat_2954116742|15435" not in get_locale_catalog().trade_stat_labels["zh-CN"]
+
+
 def test_trade_item_labels_and_check_gaps_cli() -> None:
     sync_mod = _load_sync_script_module()
 
@@ -283,11 +306,13 @@ def test_trade_item_labels_and_check_gaps_cli() -> None:
     assert "Only One" not in paired["base_item"]
 
     report = sync_mod.check_localization_gaps()
-    assert set(report.keys()) == {"uniques", "bases", "augments", "gems"}
+    assert set(report) == {
+        "uniques", "bases", "augments", "gems", "keystones", "ascendancies"
+    }
     for cat_stats in report.values():
         assert cat_stats["total"] > 0
-        assert 0.0 <= cat_stats["zh_cn_pct"] <= 100.0
-        assert 0.0 <= cat_stats["zh_tw_pct"] <= 100.0
+        assert not cat_stats["missing_zh_cn"]
+        assert not cat_stats["missing_zh_tw"]
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts" / "sync_build_names_zh.py"), "--check-gaps"],
@@ -319,7 +344,7 @@ def test_sqlite_dds_file_and_art_leaf_resolution_without_slang_hotfix() -> None:
             db.query_one("SELECT COUNT(*) AS n FROM augments WHERE dds_file IS NOT NULL")["n"]
         )
     assert u_cnt >= 400
-    assert g_cnt >= 1500
+    assert g_cnt >= 1300
     assert a_cnt >= 300
 
     assert "uhtredslegacy" not in UNIQUE_ICON_LEAF_MAP
@@ -346,3 +371,45 @@ def test_sqlite_dds_file_and_art_leaf_resolution_without_slang_hotfix() -> None:
     assert unique_radii["Heroic Tragedy"] == "Very Large"
     assert unique_radii["Undying Hate"] == "Very Large"
     assert base_radii["Time-Lost Diamond"] == "Small"
+
+
+def test_audit_third_weapon_set_and_charm_labels() -> None:
+    for slot, label in {
+        "Weapon 1 Set 3": "武器组三主手",
+        "Weapon 2 Set 3": "武器组三副手",
+        "Charm 4": "护符四",
+        "Charm 5": "护符五",
+        "Charm 6": "护符六",
+    }.items():
+        assert i18n_resolver._AUDIT_SLOTS[slot] == label
+        assert i18n_resolver._AUDIT_CONDITIONS[slot] == label
+
+
+def test_full_bonded_numeric_template_precedes_prefix_translation() -> None:
+    assert canonical_item_modifier("羁绊： 若你近期内造成过暴击，则符文结界回复速度提高 17%") == (
+        "Bonded: 17% increased Runic Ward Regeneration Rate if you've dealt a Critical Hit Recently"
+    )
+
+
+def test_trade_item_labels_do_not_infer_position_from_reordered_lists() -> None:
+    class Reordered:
+        def get_json(self, url: str) -> dict:
+            entries = (
+                [("Grand Spectrum", "Ruby"), ("Grand Spectrum", "Emerald")]
+                if "pathofexile.com" in url
+                else [("聚光谱", "翠绿珠宝"), ("聚光谱", "赤红珠宝")]
+            )
+            return {
+                "result": [
+                    {
+                        "id": "jewel",
+                        "entries": [
+                            {"name": name, "type": base, "flags": {"unique": True}}
+                            for name, base in entries
+                        ],
+                    }
+                ]
+            }
+
+    paired = _load_sync_script_module().trade_item_labels(Reordered())
+    assert paired == {"base_item": {}, "unique": {}}

@@ -25,6 +25,8 @@ from poe2brain.filters import (
     render_filter_preview_html,
     to_filter_class,
 )
+from poe2brain.filters.coop import extract_build_filter_context_from_xml
+from poe2brain.knowledge.tree import load_passive_tree_from_sqlite
 from poe2brain.models.filters import (
     BuildFilterContext,
     SoundPackStyle,
@@ -47,7 +49,7 @@ def test_sqlite_item_class_translation_and_055_index() -> None:
     assert to_filter_class("PinnacleKey_OLD", idx) is None
 
     assert "Gold" in idx.basetype_to_classes
-    assert "Zarokh's Reliquary Key: Temporalis" in idx.live_poe2_basetypes
+    assert "Origin Cradle" in idx.live_poe2_basetypes
     assert "Origin Core" in idx.live_poe2_basetypes
 
     assert "Fist of Kalguur" not in idx.basetype_to_classes
@@ -246,6 +248,48 @@ def test_native_filter_generator_all_strictnesses_and_unique_safety(
     assert '"Stellar Amulet"' in res.filter_text
 
 
+def test_live_class_and_ascendancy_filter_matrix() -> None:
+    shields = {"Tower Shields", "Crest Shields", "Targes"}
+    caster = {"Wands", "Sceptres", "Staves"}
+    matrix = {
+        "Warrior": (
+            {"Titan", "Warbringer", "Smith of Kitava"},
+            {"One Hand Maces", "Two Hand Maces"},
+            shields,
+        ),
+        "Ranger": ({"Deadeye", "Pathfinder"}, {"Bows"}, {"Quivers"}),
+        "Huntress": ({"Amazon", "Spirit Walker", "Ritualist"}, {"Spears"}, {"Bucklers"}),
+        "Mercenary": ({"Tactician", "Witchhunter", "Gemling Legionnaire"}, {"Crossbows"}, set()),
+        "Druid": ({"Oracle", "Shaman"}, {"Talismans", "Staves"}, set()),
+        "Witch": ({"Infernalist", "Blood Mage", "Lich", "Abyssal Lich"}, caster, {"Foci"}),
+        "Sorceress": (
+            {"Stormweaver", "Chronomancer", "Disciple of Varashta"},
+            caster,
+            {"Foci"},
+        ),
+        "Monk": ({"Martial Artist", "Invoker", "Acolyte of Chayula"}, {"Quarterstaves"}, set()),
+        "Duelist": ({"Knight", "Master at Arms"}, {"One Hand Swords", "Two Hand Swords"}, shields),
+        "Shadow": ({"Assassin", "Infiltrator"}, {"Daggers", "Traps"}, set()),
+    }
+    tree = load_passive_tree_from_sqlite()
+    assert len(tree.classes) == 10
+    assert len(tree.ascendancies) == 27
+    assert tree.classes.keys() == matrix.keys()
+    idx = get_filter_gamedata_index()
+    for name, (ascendancies, weapons, offhands) in matrix.items():
+        assert {asc.name for asc in tree.classes[name].ascendancies} == ascendancies
+        for asc in ascendancies:
+            ctx = extract_build_filter_context_from_xml(
+                f'<PathOfBuilding2><Build className="{name}" ascendClassName="{asc}" '
+                'level="86"/></PathOfBuilding2>',
+                index=idx,
+            )
+            assert (ctx.class_name, ctx.ascendancy_name) == (name, asc)
+            assert set(ctx.weapon_filter_classes) == weapons, asc
+            assert set(ctx.offhand_filter_classes) == offhands, asc
+            assert weapons | offhands <= idx.valid_filter_classes
+
+
 def test_pob2_build_aware_filter_generation(pob_daemon_socket: Path) -> None:
     fg = FilterGenerator()
     if get_pob2_paths().is_ready:
@@ -284,6 +328,7 @@ def test_pob2_build_aware_filter_generation(pob_daemon_socket: Path) -> None:
     )
     assert res.validation.valid
     assert res.validation.error_count == 0
+    assert res.filter_name == "poe2brain_strict"
     assert "pob_top_weapons_ilvl81" in res.filter_text
     assert '"Quarterstaves"' in res.filter_text
     assert '"Ruby Charm"' in res.filter_text
@@ -570,7 +615,7 @@ def test_restyle_safety_defaults_overwrite_guard_and_strict_validation(
     bad_out = tmp_path / "should_not_exist.filter"
     invalid_report = FilterValidationReport(
         valid=False,
-        patch="0.5.5",
+        patch="1.0.0",
         total_blocks=1,
         error_count=1,
         warning_count=0,
@@ -597,3 +642,256 @@ def test_restyle_safety_defaults_overwrite_guard_and_strict_validation(
     real_dir = preview_mod.detect_poe2_filter_dir(home_dir=Path.home())
     with pytest.raises(RuntimeError, match="Blocked test write to real PoE2 filter"):
         preview_mod.resolve_filter_install_dir(real_dir)
+
+
+def test_filter_generator_output_parity_and_coop_sections() -> None:
+    import pytest
+
+    from poe2brain.filters import coop
+    from poe2brain.filters.generator import FilterGenerator, merge_build_filter_contexts
+    from poe2brain.models.filters import BuildFilterContext, StrictnessTier
+
+    fg = FilterGenerator()
+
+    carry = BuildFilterContext(
+        class_name="Ranger",
+        ascendancy_name="Deadeye",
+        level=92,
+        main_skill="Lightning Arrow",
+        weapon_filter_classes=["Bows"],
+        offhand_filter_classes=["Quivers"],
+        preferred_armour_tags=["dex_armour"],
+        uncapped_resists=["chaos"],
+        equipped_bases=["Gemini Bow"],
+    )
+    support = BuildFilterContext(
+        class_name="Huntress",
+        ascendancy_name="Spirit Walker",
+        level=90,
+        main_skill="Companion Bond",
+        weapon_filter_classes=["Spears"],
+        offhand_filter_classes=["Bucklers"],
+        preferred_armour_tags=["dex_int_armour"],
+        uncapped_resists=["fire"],
+        equipped_bases=[],
+    )
+    merged = merge_build_filter_contexts([carry, support])
+    assert merged.weapon_filter_classes == ["Bows", "Spears"]
+    assert merged.offhand_filter_classes == ["Quivers", "Bucklers"]
+    assert merged.uncapped_resists == ["chaos", "fire"]
+    assert len(merged.party_members) == 2
+
+    res_a = fg.generate(
+        filter_name="modular_parity_check",
+        strictness=StrictnessTier.STRICT,
+        theme="forbidden_abyss",
+        use_live_economy=False,
+        build_contexts=[carry, support],
+    )
+    res_b = fg.generate(
+        filter_name="modular_parity_check",
+        strictness=StrictnessTier.STRICT,
+        theme="forbidden_abyss",
+        use_live_economy=False,
+        build_context=merged,
+    )
+
+    assert res_a.validation.valid is True
+    assert res_a.filter_text == res_b.filter_text
+    assert res_a.economy_tiered_items == res_b.economy_tiered_items
+    assert res_a.injected_override_blocks == res_b.injected_override_blocks
+    assert "# poe2brain Loot Filter" in res_a.filter_text
+    assert "$type->build_upgrade $tier->pob_top_weapons_ilvl81" in res_a.filter_text
+    assert "$type->build_upgrade $tier->pob_uncapped_resist_charms" in res_a.filter_text
+    assert "$type->build_upgrade $tier->pob_azmeri_idols" in res_a.filter_text
+    assert "$type->waystones $tier->waystone_t15_t16" in res_a.filter_text
+    assert "$type->safety_fallback $tier->anyremaining" in res_a.filter_text
+
+    ssf_res = fg.generate(
+        strictness=StrictnessTier.UBER_STRICT,
+        league="SSF Conquerors of Wraeclast",
+        use_live_economy=False,
+    )
+    assert ssf_res.validation.valid is True
+    assert '"Exalted Orb"' in ssf_res.filter_text
+    assert "$type->hidelayer $tier->raresendgame" in ssf_res.filter_text
+
+    with pytest.raises(ValueError, match="at least one BuildFilterContext"):
+        coop.merge_build_filter_contexts([])
+
+
+def test_theme_presets_static_contracts_and_tables() -> None:
+    from poe2brain.filters import themes
+    from poe2brain.filters.theme_presets import (
+        CVD_AUDIT_TIERS,
+        CVD_PROMPT_KEYWORDS,
+        CVD_SAFE_COLOR_REMAP,
+        LOOK_CVD_KEYWORDS,
+        LOOK_SOUND_STYLE_KEYWORDS,
+        LOOK_WARM_NIGHT_KEYWORDS,
+        LOOK_ZH_VOICE_KEYWORDS,
+        NAMED_SWATCHES,
+        POE_COLOR_PALETTE,
+        PROMPT_PRESET_KEYWORDS,
+        THEME_PRESETS,
+        TIER_ALIASES,
+        TIER_HIERARCHY,
+        ThemePresetSpec,
+        TierPresetSpec,
+        build_builtin_presets,
+    )
+    from poe2brain.filters.themes import BUILTIN_THEME_PRESETS
+
+    expected_presets = {
+        "forbidden_abyss",
+        "solaris_gold",
+        "vaal_blood",
+        "cyberpunk_neon",
+        "darkmode_obsidian",
+        "cobalt_arcane",
+        "zen_minimal",
+        "colorblind_safe",
+    }
+    expected_tiers = {
+        "s_plus",
+        "s",
+        "a",
+        "b",
+        "c",
+        "d",
+        "build_upgrade",
+        "waystone_high",
+        "waystone_prog",
+        "chancing",
+        "gold_high",
+        "gold_low",
+    }
+    assert set(THEME_PRESETS) == expected_presets
+    assert set(BUILTIN_THEME_PRESETS) == expected_presets
+
+    for preset_id, spec in THEME_PRESETS.items():
+        assert isinstance(spec, ThemePresetSpec)
+        assert spec.id == preset_id
+        assert set(spec.tiers) == expected_tiers
+        for tier_spec in spec.tiers.values():
+            assert isinstance(tier_spec, TierPresetSpec)
+
+    assert len(POE_COLOR_PALETTE) == 11
+    assert "gold" in NAMED_SWATCHES and "金色" in NAMED_SWATCHES
+    assert "deuteranopia" in CVD_PROMPT_KEYWORDS and "色盲" in CVD_PROMPT_KEYWORDS
+    assert len(PROMPT_PRESET_KEYWORDS) >= 7
+    assert TIER_ALIASES["divine"] == "s_plus" and TIER_ALIASES["引路石"] == "waystone_high"
+    assert len(CVD_AUDIT_TIERS) == 11
+    assert CVD_SAFE_COLOR_REMAP == {"Red": "Orange", "Green": "Cyan"}
+    assert len(TIER_HIERARCHY) == 6
+    assert len(LOOK_CVD_KEYWORDS) == 4
+    assert "2am" in LOOK_WARM_NIGHT_KEYWORDS and "护耳" in LOOK_WARM_NIGHT_KEYWORDS
+    assert len(LOOK_SOUND_STYLE_KEYWORDS) == 6
+    assert "中文语音" in LOOK_ZH_VOICE_KEYWORDS
+
+    rebuilt = build_builtin_presets(themes._mk_tier)
+    assert set(rebuilt) == expected_presets
+    for pid in expected_presets:
+        assert rebuilt[pid].model_dump() == BUILTIN_THEME_PRESETS[pid].model_dump()
+
+
+def test_themes_reexports_color_math_and_look_parsing() -> None:
+    from poe2brain.filters import theme_presets, themes
+    from poe2brain.filters.theme_presets import THEME_PRESETS
+    from poe2brain.filters.themes import (
+        audit_theme_cvd,
+        compose_theme,
+        compute_cie_delta_e,
+        compute_wcag_contrast,
+        ensure_wcag_contrast,
+        get_visual_theme,
+        list_visual_themes,
+        parse_look_intent,
+        simulate_cvd_color,
+    )
+    from poe2brain.models.filters import ColorVisionDeficiency, RgbaColor
+
+    assert themes.THEME_PRESETS is theme_presets.THEME_PRESETS
+    assert themes.TIER_HIERARCHY is theme_presets.TIER_HIERARCHY
+    assert themes.build_builtin_presets is theme_presets.build_builtin_presets
+    assert len(list_visual_themes()) == len(THEME_PRESETS)
+
+    cb = get_visual_theme("colorblind_safe")
+    audit = audit_theme_cvd(cb, require_unique_shapes=True)
+    assert audit.cvd_safe is True
+
+    white = RgbaColor(r=255, g=255, b=255, a=255)
+    black = RgbaColor(r=0, g=0, b=0, a=255)
+    assert compute_wcag_contrast(white, black) == 21.0
+    adjusted, ratio = ensure_wcag_contrast(RgbaColor(r=40, g=40, b=40, a=255), black, min_ratio=4.5)
+    assert ratio >= 4.5
+    assert adjusted.r > 40
+
+    sim = simulate_cvd_color((235, 45, 55), ColorVisionDeficiency.DEUTERANOPIA)
+    assert compute_cie_delta_e((235, 45, 55), sim) > 0.0
+
+    composed = compose_theme("cyberpunk neon with hot pink and cyan, huge text on divines")
+    assert composed.base_preset == "cyberpunk_neon"
+    assert composed.tiers["s_plus"].font_size == 45
+    assert all(st.contrast_ratio >= 4.5 for st in composed.tiers.values())
+
+    intent_en = parse_look_intent("red-green colorblind safe, 2am warm night ritual gong")
+    assert intent_en == {
+        "cvd_safe": "deuteranopia",
+        "warm_night_mode": True,
+        "sound_style": "ritual_gong",
+        "voice_language": "en",
+    }
+    intent_zh = parse_look_intent("护耳模式，中文语音大货播报，蓝黄色盲")
+    assert intent_zh == {
+        "cvd_safe": "tritanopia",
+        "warm_night_mode": True,
+        "sound_style": "voice_callout",
+        "voice_language": "zh",
+    }
+
+
+def test_strict_currency_only_hides_priced_items() -> None:
+    from poe2brain.filters.sections import STRICTNESS_POLICIES, bucket_fungible_economy_items
+
+    buckets, priced = bucket_fungible_economy_items(
+        get_filter_gamedata_index(),
+        {"Scroll of Wisdom": 0.01},
+        STRICTNESS_POLICIES[StrictnessTier.UBER_STRICT],
+        league="Standard",
+    )
+    assert priced == 1
+    assert buckets["hide"] == ["Scroll of Wisdom"]
+    assert {"Mirror of Kalandra", "Divine Orb"} <= set(buckets["c"])
+
+
+@pytest.mark.parametrize("operator", ["==", "!="])
+def test_explicit_mod_string_comparison_round_trip(operator: str) -> None:
+    from poe2brain.filters import parse_filter_text
+
+    text = f'Show\n\tHasExplicitMod {operator} "of War"'
+    assert parse_filter_text(text).render().strip() == text
+
+
+def test_healing_preserves_interleaved_import() -> None:
+    from poe2brain.filters import heal_filter_text
+
+    text = 'Show\n\tBaseType == "Divine Orb"\nImport "rest.filter" Optional\nHide\n'
+    healed = heal_filter_text(text).healed_text
+    position = healed.index('Import "rest.filter" Optional')
+    assert healed.index("Divine Orb") < position < healed.index("Hide")
+
+
+def test_mercenary_crossbow_shot_defaults() -> None:
+    ctx = extract_build_filter_context_from_xml(
+        '<PathOfBuilding2><Build className="Mercenary"/>'
+        '<Skills><Skill><Gem nameSpec="Crossbow Shot"/></Skill></Skills></PathOfBuilding2>'
+    )
+    assert ctx.weapon_filter_classes == ["Crossbows"]
+    assert ctx.offhand_filter_classes == []
+
+
+def test_lineage_spirit_and_meta_filter_classes() -> None:
+    classes = get_filter_gamedata_index().basetype_to_classes
+    assert classes["Oisín's Oath"] == {"Support Gems"}
+    assert classes["Blasphemy"] == classes["Arctic Armour"] == {"Skill Gems"}

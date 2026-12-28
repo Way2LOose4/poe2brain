@@ -129,7 +129,7 @@ def test_bridge_lifecycle_and_crash_recovery() -> None:
     with Pob2Bridge(use_daemon=False) as bridge:
         ping = bridge.ping()
         assert ping["ok"] is True
-        assert ping["treeVersion"] == "0_5"
+        assert ping["treeVersion"] == "1_0"
         assert bridge.is_running is True
 
         batch = bridge.call_batch(
@@ -244,6 +244,29 @@ def test_slots_clone_undo_redo_and_isolation(build_service: BuildService) -> Non
     slot_names = {s["slot"] for s in build_service.list_slots()["slots"]}
     assert {"main", "candidate", "temp_monk"} <= slot_names
     build_service.delete_slot("temp_monk")
+
+
+def test_campaign_claim_survives_failed_import_and_respects_undo_redo(
+    build_service: BuildService, unclaimed_campaign_code: str
+) -> None:
+    slot = "campaign"
+    loaded = build_service.load_build(unclaimed_campaign_code, slot=slot)
+    assert sum("fixed campaign" in w for w in loaded.import_warnings) == 1
+    before = build_service.inspect_build(slot)
+    broken = {"class": "Titan", "level": 84, "equipment": [{"inventoryId": "Ring"}]}
+    with pytest.raises(Pob2BridgeError, match="Could not import GGG character"):
+        build_service.import_ggg_character_json(json.dumps(broken), slot=slot)
+    assert build_service.inspect_build(slot) == before
+
+    rewards = before["config"]["questRewards"]
+    deselect = {q["key"]: False for q in rewards if q["selected"]}
+    cleared = build_service.set_config(deselect, slot=slot)
+    assert build_service.undo(slot).spirit_total == loaded.spirit_total
+    redone = build_service.redo(slot)
+    assert redone.spirit_total == cleared.spirit_total
+    assert not any("fixed campaign" in w for w in redone.import_warnings)
+    restored = build_service.inspect_build(slot)["config"]["questRewards"]
+    assert not any(q["selected"] for q in restored)
 
 
 def test_universal_load_and_export_formats(build_service: BuildService, tmp_path: Path) -> None:
@@ -396,6 +419,7 @@ def test_audit_restores_boss_resistance_and_lists_unparsed_mods(
     svc.equip_item(
         "Rarity: NORMAL\nGargantuan Life Flask", target_slot="Flask 1", slot=slot, active=True
     )
+    svc.set_config({}, custom_mods="+1 Charm Slot", slot=slot)
     svc.equip_item("Rarity: NORMAL\nStone Charm", target_slot="Charm 1", slot=slot, active=True)
     for keep, stripped in [("flasks", "Charm 1"), ("charms", "Flask 1")]:
         flags = {f.flag for f in svc.audit_build(slot, keep=[keep]).stripped_flags}
@@ -405,7 +429,7 @@ def test_audit_restores_boss_resistance_and_lists_unparsed_mods(
 @pytest.fixture(scope="module")
 def wolf_pack_code() -> str:
     with gzip.open(
-        Path(__file__).parent / "fixtures/sample_builds_0.5.5.json.gz", "rt", encoding="utf-8"
+        Path(__file__).parent / "fixtures/sample_builds.json.gz", "rt", encoding="utf-8"
     ) as handle:
         return next(
             row["pob_code"] for row in json.load(handle)["builds"] if row["fixture_id"] == "lich-05"
@@ -550,6 +574,8 @@ Implicits: 0
     single = build_service.diff_item(
         gg_wand, target_slot="Weapon 1", slot="main", price_exalted=25.0
     )
+    assert single.item_fit["mod_count"] == 5
+    assert single.item_fit["primary_driver"] == "DPS"
     assert single.full_dps_delta > 300.0
     assert single.dps_per_exalted is not None and single.dps_per_exalted > 10.0
 
@@ -703,9 +729,19 @@ def test_find_live_slot_upgrades_mocked_closed_loop(
         url = str(request.url)
         if "/api/trade2/search/poe2/" in url:
             body = json.loads(request.content.decode("utf-8"))
-            if body["sort"] == {"price": "desc"}:
-                assert body["query"]["stats"][0]["type"] == "count"
-                assert len(body["query"]["stats"][0]["filters"]) >= 4
+            groups = body["query"]["stats"]
+            if groups[0]["type"] == "count":
+                ids = [f["id"] for f in groups[0]["filters"]]
+                if len(ids) == 2:
+                    # Paired search sorts by damage, with either skill-level roll.
+                    assert set(ids) == {"explicit.stat_1545858329", "explicit.stat_124131830"}
+                    assert groups[0]["value"] == {"min": 1}
+                    assert groups[1]["type"] == "and"
+                    assert groups[1]["filters"][0]["id"] == "explicit.stat_3141070085"
+                    assert body["sort"] == {"stat.explicit.stat_3141070085": "desc"}
+                else:
+                    assert len(ids) >= 4
+                    assert body["sort"] == {"stat." + ids[0]: "desc"}
             return httpx.Response(
                 200,
                 json={
@@ -930,7 +966,11 @@ def test_audit_tracks_saved_skill_and_spirit_on_each_weapon_set(
         "Herald of Thunder": "Both",
     }.items()
     assert "unselected_quest_rewards" in audit.warning_codes
-    assert any(q.area == "Qimah" for q in audit.unselected_quest_rewards)
+    assert len(audit.unselected_quest_rewards) >= 1
+    assert all(
+        q.area != "Qimah"
+        for q in audit.unselected_quest_rewards
+    )
     assert "剧情永久奖励未勾选" in chinese
 
     xml = ET.fromstring(build_service.export_build(slot=slot, fmt="xml"))
@@ -1065,14 +1105,19 @@ def test_rank_radius_jewels_controlled_metamorphosis_and_against_darkness(
     assert len(top.ring_notables) >= 1
     assert top.per_point_delta >= 0.0
 
-    amazon = Path(__file__).resolve().parents[1] / "benchmarks/fixtures/amazon_ice_shot_0_5_5.xml"
+    amazon = Path(__file__).resolve().parents[1] / "benchmarks/fixtures/amazon_ice_shot.xml"
+    # The repaired 0_5 tree has five allocated sockets in this fixture.
     baseline = build_service.load_build(amazon, slot="socket_oracle")
     atd_report = build_service.rank_radius_jewels(
         "Against the Darkness", slot="socket_oracle", max_path_dist=0, top_n=5
     )
     assert atd_report.jewel_name == "Against the Darkness"
-    assert all(c.ring_index == 1 and c.ring_label == "Small Radius" for c in atd_report.candidates)
+    assert all(
+        c.ring_index == 1 and c.ring_label == "Small Radius"
+        for c in atd_report.candidates
+    )
     leader = atd_report.candidates[0]
+    assert leader.socket_allocated and leader.socket_path_dist == 0
     raw_item = "\n".join(
         [
             "Rarity: UNIQUE",
@@ -1274,10 +1319,10 @@ def test_find_live_slot_upgrades_craft_topoff_beats_prefinished_corrupted(
 
 
 def test_average_hit_skill_uses_hit_rate_in_upgrade_ranking(build_service: BuildService) -> None:
-    slot = "grim-pillars"
+    slot = "lightning-warp"
     build_service.create_character("Druid", "Oracle", level=87, slot=slot)
     baseline = build_service.set_gem_links(
-        ["Grim Pillars 15/0"], slot=slot, include_in_full_dps=False
+        ["Lightning Warp 15/0"], slot=slot, include_in_full_dps=False
     )
     assert baseline.effective_dps == baseline.total_dps > baseline.combined_dps
     ring = "Rarity: RARE\nStorm Loop\nGold Ring\nImplicits: 0\n20% increased Cast Speed"
@@ -1516,3 +1561,398 @@ def test_import_warnings_skill_group_audit_and_duplicate_lineage_check(
     )
     custom_cfg = build_service.get_stats(slot)
     assert any("dewater_recommended" in w for w in custom_cfg.import_warnings)
+
+
+def test_submodule_pure_helpers_smoke() -> None:
+    import poe2brain.pob.hc_audit as pob_hc_audit
+    import poe2brain.pob.optimizer as pob_optimizer
+    import poe2brain.pob.stats as pob_stats
+    import poe2brain.pob.upgrades as pob_upgrades
+    import poe2brain.pob.what_if as pob_what_if
+
+    est = pob_upgrades.estimate_poe2_gold_respec(90, refunded_passives=2, refunded_ascendancy=1)
+    assert est.character_level == 90
+    assert est.total_gold_cost == 7 * est.gold_per_passive_point
+
+    emotions, tier = pob_optimizer._resolve_anoint_emotions(["Ire", "Fear", "Melancholy"])
+    assert emotions == [
+        "Diluted Liquid Ire",
+        "Concentrated Liquid Fear",
+        "Potent Liquid Melancholy",
+    ]
+    assert tier == "endgame_simulacrum"
+
+    rewritten = pob_optimizer._rewrite_item_runes(
+        "Rarity: RARE\nTest\nSockets: S S\nRune: Old Rune\nImplicits: 0\n+50 to maximum Life",
+        ["Locked Rune"],
+        ["Greater Iron Rune"],
+    )
+    assert "Rune: Locked Rune" in rewritten
+    assert "Rune: Greater Iron Rune" in rewritten
+    assert "Rune: Old Rune" not in rewritten
+
+    edited = pob_what_if._edit_pob_item_text(
+        "Rarity: RARE\nTest\nImplicits: 0\n+20 to Strength\n+30 to maximum Life",
+        add_mod_lines=["+40% to Fire Resistance"],
+        remove_mod_substrings=["strength"],
+        set_quality=20,
+    )
+    assert "Quality: 20" in edited
+    assert "+40% to Fire Resistance" in edited
+    assert "Strength" not in edited
+
+    stats = pob_stats._to_build_stats(
+        {
+            "Life": 1200,
+            "EnergyShield": 3000,
+            "FireResist": 75,
+            "ColdResist": 75,
+            "LightningResist": 75,
+            "ChaosResist": 0,
+            "ChaosMaximumHitTaken": 3000,
+        },
+        character={"level": 85},
+    )
+    risks, pinnacle_ready, charms = pob_hc_audit._evaluate_hc_rip_risks(stats)
+    assert not pinnacle_ready
+    assert charms == []
+    assert any(r.risk_id == "bleed_poison_es_bypass" for r in risks)
+    assert any(r.risk_id == "chaos_2x_es_vulnerability" for r in risks)
+
+
+def test_list_valid_supports_excludes_legacy_and_drop_disabled_gems(
+    build_service: BuildService,
+) -> None:
+    supports = build_service.list_valid_supports("main", group_index=1)
+    by_name = {str(s["name"]): s for s in supports}
+    removed_or_legacy = {
+        "Ferocity",
+        "Bloodlust",
+        "Commandment",
+        "Overextend",
+        "Ruthless",
+        "Flamepierce",
+        "Infernal Legion III",
+        "Shock Conduction II",
+        "Murderous Intent",
+        "Lasting Ground",
+        "Undermine",
+    }
+    assert not (removed_or_legacy & set(by_name))
+    for sup in supports:
+        if sup["isLineage"]:
+            continue
+        assert int(sup["supportTier"]) >= 1 or sup["name"] in {
+            "Concussive Runes",
+            "Runic Infusion",
+            "Runeforged Blades",
+            "Runic Extraction",
+            "Scouring Flame",
+            "Fist Of Kalguur",
+            "Healing Runes",
+        }
+    if "Bhatair's Vengeance" in by_name:
+        assert by_name["Bhatair's Vengeance"]["isLineage"] is True
+    if "Zarokh's Revolt" in by_name:
+        assert by_name["Zarokh's Revolt"]["isLineage"] is True
+
+
+def test_audit_checks_third_set_after_safe_primary_swap() -> None:
+    from unittest.mock import Mock
+
+    from poe2brain.pob.audit import audit_build
+
+    service = Mock()
+    service.bridge.request_timeout = 30
+    active = {
+        "CalculatedWeaponSet": 1,
+        "TotalEHP": 10000,
+        "FireResist": 75,
+        "SpiritCalculated": True,
+        "SpiritUnreserved": 20,
+        "ActiveTrapLimit": 2,
+    }
+    safe = {**active, "CalculatedWeaponSet": 2}
+    third = {
+        **active,
+        "TotalEHP": 5000,
+        "FireResist": 50,
+        "MissingFireResist": 25,
+        "SpiritUnreserved": -10,
+        "Str": 50,
+        "ReqStr": 70,
+    }
+    service.bridge.call.return_value = {
+        "items": [],
+        "rawStats": {"ActiveMineLimit": 3},
+        "sustainableStats": active,
+        "tree": {"treeVersion": "1_0", "notables": [{"name": "Valour"}, {"name": "Rage"}]},
+        "weaponSwap": {
+            "hasWeaponSwap": True,
+            "activeSet": 1,
+            "alternateSet": 2,
+            "alternateStats": safe,
+            "alternateSets": [
+                {"set": 3, "stats": third},
+                {"set": 2, "stats": safe},
+            ],
+        },
+    }
+    audit = audit_build(service)
+    assert audit.raw_stats.active_mine_limit == 3
+    assert audit.raw_stats.active_trap_limit is None
+    assert audit.sustainable_pinnacle_stats.active_trap_limit == 2
+    assert audit.sustainable_pinnacle_stats.active_mine_limit is None
+    assert "valour_rage_darkness_conflict" in audit.warning_codes
+    swap = audit.weapon_swap_audit
+    assert swap.alternate_set == 2 and swap.alternate_attributes_met
+    assert set(swap.stats_by_set) == {1, 2, 3}
+    assert swap.stats_by_set[2].spirit_unreserved == 20
+    assert swap.stats_by_set[3].spirit_unreserved == -10
+    assert swap.stats_by_set[3].total_ehp == 5000
+    assert not swap.stats_by_set[3].attributes_met
+    assert swap.stats_by_set[3].fire_resist == 50
+    assert len(swap.swap_warnings) == 4
+    assert all("Weapon Set 3" in warning for warning in swap.swap_warnings)
+    assert "weapon_swap_trap" in audit.bottleneck_codes
+    payload = service.bridge.call.return_value
+    payload["weaponSwap"]["alternateSets"] = {"2": safe, "3": third}
+    payload["weaponSwap"]["ws2Populated"] = True
+    payload["skills"] = {
+        "spiritReservations": [{"skillName": "Blink", "weaponSet": "Set 1+2", "totalReserved": 60}]
+    }
+    assert "spirit_dual_weapon_set_overlap" not in audit_build(service).warning_codes
+    payload["skills"]["spiritReservations"][0]["weaponSet"] = "Set 1+3"
+    overlap = audit_build(service)
+    assert "spirit_dual_weapon_set_overlap" in overlap.warning_codes
+    assert any("overlap on alternate Weapon Set 3" in w for w in overlap.warnings)
+
+
+def test_hc_recap_prioritizes_lethal_damage_for_loaded_build(build_service: BuildService) -> None:
+    from poe2brain.pob.hc_audit import audit_hc_readiness
+
+    report = audit_hc_readiness(
+        build_service,
+        top_defensive_nodes=0,
+        death_recap="Killed by: Boss\nEarlier hit: Cold 50\nLethal hit: Fire 999,999\n"
+        "Lethal DoT: Poison 200\nLethal: Corrupted Blood",
+    )
+    analysis = report.death_recap_analysis
+    assert analysis["lethal_types"] == ["fire", "poison", "corrupted blood"]
+    fire, poison, blood = analysis["layers"]
+    assert fire["max_hit"] == report.max_hits["fire"]
+    assert fire["resistance"] == report.dewatered_audit.sustainable_pinnacle_stats.fire_resist
+    assert poison["max_hit"] is None and poison["charm_active"] is False
+    assert blood["kind"] == "stored"
+    fixes = " ".join(analysis["prioritized_fixes"])
+    assert "Fire Max Hit" in fixes and "Cold" not in fixes
+    assert "Corrupted Blood" in fixes and "Antidote" in fixes
+    assert audit_hc_readiness(build_service, top_defensive_nodes=0).death_recap_analysis is None
+
+
+def test_eval_item_fit_reports_sqlite_tiers_and_unknown_rolls() -> None:
+    from unittest.mock import Mock
+
+    from poe2brain.pob.upgrades import eval_item
+
+    service = Mock()
+    service.bridge.call.return_value = {
+        "before": {"EffectiveDPS": 100},
+        "after": {"EffectiveDPS": 110},
+        "pctChange": {"EffectiveDPS": 10, "TotalEHP": 3},
+    }
+    item = (
+        "Rarity: RARE\nThunder\nRuby Ring\nImplicits: 0\n"
+        "+95 to maximum Life\n+28% to Cold Resistance"
+    )
+    fit = eval_item(service, item).item_fit
+    assert fit["mod_count"] == 2
+    assert fit["prefix_count"] == fit["suffix_count"] == 1
+    assert fit["open_prefixes"] == fit["open_suffixes"] == 2
+    assert fit["verdict"] == "upgrade" and fit["primary_driver"] == "DPS"
+    life = fit["mods"][0]
+    assert life["display_tier"] is not None and life["roll_min"] <= 95 <= life["roll_max"]
+    bad_roll = eval_item(service, item.replace("95", "9999")).item_fit["mods"][0]
+    assert bad_roll["display_tier"] is None and bad_roll["roll_percentile"] is None
+    unknown = eval_item(service, item + "\n+10 to Unrecorded Stat").item_fit
+    assert unknown["mods"][-1]["display_tier"] is None
+    assert unknown["open_prefixes"] is None
+    service.bridge.call.return_value["pctChange"]["TotalEHP"] = -12
+    mixed = eval_item(service, item).item_fit
+    assert mixed["verdict"] == "sidegrade" and mixed["primary_driver"] == "EHP"
+    service.bridge.call.return_value["pctChange"]["EffectiveDPS"] = -5
+    assert eval_item(service, item).item_fit["verdict"] == "downgrade"
+
+
+def test_undo_gem_links_preserves_previous_equip(build_service: BuildService) -> None:
+    slot = "undo_links"
+    build_service.create_character("Sorceress", level=85, slot=slot)
+    equipped = build_service.equip_item(BASELINE_CHEST, target_slot="Body Armour", slot=slot)
+    linked = build_service.set_gem_links(["Spark 20/20"], slot=slot)
+    assert "Spark" in linked.active_skills
+    restored = build_service.undo(slot)
+    assert "Spark" not in restored.active_skills
+    assert restored.spirit_total == equipped.spirit_total
+    assert build_service.inspect_build(slot)["items"][0]["title"] == "Glyph Wrap"
+
+
+def test_zero_unreserved_pools_are_not_missing() -> None:
+    from poe2brain.pob.stats import _to_build_stats
+
+    totals = {"Life": 900, "Mana": 600, "ManaCost": 10}
+    zero = _to_build_stats({**totals, "LifeUnreserved": 0, "ManaUnreserved": 0})
+    assert zero.life_unreserved == zero.mana_unreserved == 0
+    assert not zero.mana_payable
+    missing = _to_build_stats({**totals, "ManaUnreserved": None})
+    assert (missing.life_unreserved, missing.mana_unreserved) == (900, 600)
+    assert missing.mana_payable
+
+
+@pytest.mark.parametrize("domain", ["fractured", "crafted"])
+def test_pob_metadata_preserves_mod_domain_and_tier(domain: str) -> None:
+    from poe2brain.pob.upgrades import _parse_pob_item_mods
+
+    header = "Rarity: RARE\nThunder\nRuby Ring\nImplicits: 0\n"
+    plain = _parse_pob_item_mods(header + "+95 to maximum Life")
+    tagged = _parse_pob_item_mods(
+        header + "{tags:life}{prefix}{" + domain + "}{range:0.5}+95 to maximum Life"
+    )
+    assert tagged.mods[0].domain == domain
+    assert tagged.prefix_count == plain.prefix_count == 1
+    assert tagged.mods[0].display_tier == plain.mods[0].display_tier is not None
+
+
+def test_block_chances_and_hc_charm_coverage() -> None:
+    from poe2brain.pob.hc_audit import _evaluate_hc_rip_risks
+    from poe2brain.pob.stats import _to_build_stats
+
+    stats = _to_build_stats(
+        {"BlockChance": 41, "EffectiveBlockChance": 23, "EnergyShield": 1500, "Life": 1000}
+    )
+    assert (stats.block_chance, stats.effective_block_chance) == (41, 23)
+    items = [
+        {"slot": "Charm 1", "active": True, "baseName": "Amethyst Charm"},
+        {"slot": "Charm 2", "active": True, "baseName": "Antidote Charm"},
+        {"slot": "Charm 3", "active": False, "baseName": "Staunching Charm"},
+    ]
+
+    def check(limit: int) -> tuple[str, list[str]]:
+        risks, _, charms = _evaluate_hc_rip_risks(
+            stats,
+            items=items,
+            raw_pob_stats={"CharmLimit": limit, "FireResistOverCap": 10},
+            lang="en",
+        )
+        by_id = {risk.risk_id: risk for risk in risks}
+        assert "Penetration applies separately" in by_id["thin_resist_overcap"].summary
+        return by_id["bleed_poison_es_bypass"].summary, charms
+
+    summary, charms = check(1)
+    assert "no Antidote" in summary and "after a Chaos Hit" in summary
+    assert charms == ["Amethyst Charm"]
+    summary, charms = check(3)
+    assert "no Antidote" not in summary and "no Staunching" in summary
+    assert len(charms) == 2
+    stats.keystones.append("Oasis")
+    summary, charms = check(3)
+    assert "Oasis" in summary and charms == []
+
+
+def test_import_respects_positive_selected_group_and_ignores_full_dps(
+    build_service: BuildService,
+) -> None:
+    xml = """<PathOfBuilding2><Build level="80" targetVersion="0_1" mainSocketGroup="2"/>
+        <Skills><SkillSet id="1">
+            <Skill enabled="true" includeInFullDPS="true">
+                <Gem nameSpec="Arc" level="20" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true">
+                <Gem nameSpec="Spark" level="1" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true">
+                <Gem nameSpec="Ice Shot" level="15" quality="0" enabled="true"/>
+            </Skill>
+        </SkillSet></Skills></PathOfBuilding2>"""
+    selected = build_service.load_build(xml, slot="selected_damage")
+    assert (selected.main_skill, selected.calculated_skill_group) == ("Spark", 2)
+    assert 0 < selected.player_skill_dps < selected.full_dps
+
+    # No bow is equipped. Ice Shot contributes nothing even with a positive FullDPS.
+    zero = build_service.load_build(
+        xml.replace('mainSocketGroup="2"', 'mainSocketGroup="3"'), slot="zero_damage"
+    )
+    assert (zero.main_skill, zero.calculated_skill_group) == ("Arc", 1)
+    assert zero.source_main_skill == "Ice Shot"
+    utility = build_service.load_build(
+        """<PathOfBuilding2><Build level="80" targetVersion="0_1" mainSocketGroup="1"/>
+        <Skills><SkillSet id="1">
+            <Skill enabled="true">
+                <Gem nameSpec="Wind Dancer" level="15" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true">
+                <Gem nameSpec="Despair" level="15" quality="0" enabled="true"/>
+            </Skill>
+        </SkillSet></Skills></PathOfBuilding2>""",
+        slot="utility_only",
+    )
+    assert utility.source_main_skill == "Wind Dancer"
+    assert utility.main_skill is None
+    assert utility.calculated_skill_group is None
+
+
+@pytest.mark.parametrize(
+    "skill, expected",
+    [
+        ("Fireball", {"FireDamage": 40, "ElementalDamage": 50}),
+        ("Ice Shot", {"ColdDamage": 30, "ElementalDamage": 50}),
+        ("Contagion", {"ChaosDamage": 80, "Damage": 60}),
+    ],
+)
+def test_dps_breakdown_uses_dealt_damage_types(
+    build_service: BuildService, skill: str, expected: dict[str, int]
+) -> None:
+    slot = "damage_types"
+    xml = f"""<PathOfBuilding2><Build level="80" targetVersion="0_1" mainSocketGroup="1"/>
+        <Skills><SkillSet id="1">
+            <Skill enabled="true">
+                <Gem nameSpec="Wind Dancer" level="10" quality="0" enabled="true"/>
+            </Skill>
+            <Skill enabled="true" includeInFullDPS="true">
+                <Gem nameSpec="{skill}" level="15" quality="0" enabled="true"/>
+            </Skill>
+        </SkillSet></Skills></PathOfBuilding2>"""
+    stats = build_service.load_build(xml, slot=slot)
+    if skill == "Ice Shot":
+        build_service.equip_item(
+            "Rarity: RARE\nHavoc Song\nShortbow\nImplicits: 0\n100% increased Physical Damage",
+            target_slot="Weapon 1",
+            slot=slot,
+        )
+        stats = build_service.load_build(
+            build_service.export_build(slot=slot, fmt="xml"), slot=slot
+        )
+    assert stats.main_skill == skill and stats.player_skill_dps > 0
+    build_service.equip_item(
+        """Rarity: RARE
+Glyph Wrap
+Hexer's Robe
+Implicits: 0
+30% increased Cold Damage
+40% increased Fire Damage
+50% increased Elemental Damage
+60% increased Damage over Time
+70% increased Area Damage
+80% increased Chaos Damage""",
+        target_slot="Body Armour",
+        slot=slot,
+    )
+    for query in ("FullDPS", "dps"):
+        report = build_service.explain_calc(query, slot=slot)
+        assert report.active_skill_name == skill
+        item = [m for m in report.modifiers if m.source_type == "Item" and m.mod_type == "INC"]
+        assert {m.stat_name: m.value for m in item} == expected
+        total = next(t for t in report.source_totals if t.source_type == "Item")
+        assert total.inc_total == sum(expected.values())
+    if skill == "Fireball":
+        direct = build_service.explain_calc("ColdDamage", slot=slot)
+        assert any(m.stat_name == "ColdDamage" and m.value == 30 for m in direct.modifiers)

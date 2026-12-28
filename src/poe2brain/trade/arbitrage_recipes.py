@@ -9,6 +9,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from poe2brain.config import DEFAULT_LEAGUE
 from poe2brain.knowledge.db import GamedataDB
 from poe2brain.trade.arbitrage_orderbook import (
@@ -47,7 +49,7 @@ TIERED_RUNE_BASES: tuple[str, ...] = (
     "charging",
 )
 
-# Verified 15,000-sample PoE2 Reforging Bench Catalyst drop weights (non-uniform).
+# Verified 15,000-sample PoE2 Forgemaster's Bench Catalyst drop weights (non-uniform).
 EMPIRICAL_CATALYST_REFORGE_WEIGHTS: dict[str, float] = {
     "neural": 13.58,
     "carapace": 13.26,
@@ -146,13 +148,19 @@ def scan_cross_denomination_spreads(
 
     # Map poe.ninja maxVolumeRate for exact quote-leg inspection
     ninja_line_by_id: dict[str, Mapping[str, Any]] = {}
-    for ext in POENINJA_EXCHANGE_TYPES:
+    raw_exchange_types = getattr(economy, "ninja_exchange_types", None)
+    exchange_types = (
+        raw_exchange_types
+        if isinstance(raw_exchange_types, Sequence) and not isinstance(raw_exchange_types, str)
+        else POENINJA_EXCHANGE_TYPES
+    )
+    for ext in exchange_types:
         try:
             ov = economy.get_exchange_overview(ext, league=league, force_refresh=False)
             for line in ov.get("lines") or []:
                 if isinstance(line, Mapping) and line.get("id"):
                     ninja_line_by_id[str(line["id"]).strip().lower()] = line
-        except Exception:
+        except (httpx.HTTPError, OSError, ValueError, RuntimeError):
             continue
 
     opportunities: list[ArbitrageOpportunity] = []
@@ -233,9 +241,8 @@ def scan_cross_denomination_spreads(
 
     genuine_candidates.sort(key=lambda row: (row[0], row[2]), reverse=True)
 
-    for idx, (vol, entry, true_spread_pct, scout_div, ninja_div) in enumerate(
-        genuine_candidates[:8]
-    ):
+    # Aggregate turnover prioritizes history requests only. The shortlist needs both books.
+    for idx, (vol, entry, true_spread_pct, scout_div, ninja_div) in enumerate(genuine_candidates):
         # Optional pair-history confirmation on top N candidates
         history_note: str | None = None
         if idx < verify_pair_history_top_n:
@@ -254,14 +261,18 @@ def scan_cross_denomination_spreads(
                             f"Verified against latest poe2scout pair history "
                             f"({latest_rel:.3f} Div/unit)."
                         )
-            except Exception:
+            except (httpx.HTTPError, OSError, ValueError, TypeError, RuntimeError):
                 pass
 
         if not math.isfinite(true_spread_pct) or true_spread_pct < min_spread_pct:
             continue
 
         line = ninja_line_by_id.get(entry.id, {})
-        mvc = str(line.get("maxVolumeCurrency") or entry.max_volume_currency or "divine")
+        mvc = str(line.get("maxVolumeCurrency") or entry.max_volume_currency or "divine").lower()
+        if mvc not in ("exalted", "chaos", "divine") or (
+            mvc == "chaos" and not _positive_rate(chaos_ex)
+        ):
+            continue
         mvr = line.get("maxVolumeRate")
 
         # Buy in the cheaper denomination book (`Exalted`/`Chaos` vs `Divine`) and sell richer
@@ -274,34 +285,23 @@ def scan_cross_denomination_spreads(
         if prof_ex <= 5.0:
             continue
 
-        cheaper_leg = "Exalted/Chaos book" if scout_div < ninja_div else f"{mvc.title()} book"
-        richer_leg = f"{mvc.title()} book" if scout_div < ninja_div else "Exalted/Chaos book"
-
-        # Alva charges Gold strictly on the RECEIVED item on each leg:
-        # Leg 1 (buy 1x item): receive 1x entry.id -> gold_per_unit(entry.id)
-        # Leg 2 (sell 1x item on richer book): receive sell proceeds in Divine / Chaos / Exalted
-        alt_denom = (
-            "chaos" if _positive_rate(chaos_ex) and executable_low_ex >= chaos_ex * 2 else "exalted"
-        )
-        alt_unit_ex = chaos_ex if alt_denom == "chaos" else 1.0
+        # Use the same two books for the instructions, Gold fee and liquidity evidence.
+        alternative = "divine" if mvc == "exalted" else "exalted"
         if scout_div < ninja_div:
-            sell_denom = mvc if mvc in ("divine", "chaos", "exalted") else "divine"
-            sell_unit_ex = (
-                div_ex
-                if sell_denom == "divine"
-                else (chaos_ex if sell_denom == "chaos" and _positive_rate(chaos_ex) else 1.0)
-            )
-            sell_qty = executable_high_ex / sell_unit_ex
-            gold_est = estimate_leg_gold(entry.id, 1.0, executable_low_ex) + estimate_leg_gold(
-                sell_denom, sell_qty, sell_unit_ex
-            )
-            units = 1 + max(1, int(math.ceil(sell_qty)))
+            buy_denom, sell_denom = alternative, mvc
         else:
-            sell_qty = executable_high_ex / alt_unit_ex
-            gold_est = estimate_leg_gold(entry.id, 1.0, executable_low_ex) + estimate_leg_gold(
-                alt_denom, sell_qty, alt_unit_ex
+            use_chaos = (
+                mvc != "chaos" and _positive_rate(chaos_ex) and executable_low_ex >= chaos_ex * 2
             )
-            units = 1 + max(1, int(math.ceil(sell_qty)))
+            buy_denom, sell_denom = mvc, "chaos" if use_chaos else alternative
+        cheaper_leg = f"{buy_denom.title()} book"
+        richer_leg = f"{sell_denom.title()} book"
+        sell_unit_ex = {"divine": div_ex, "chaos": chaos_ex, "exalted": 1.0}[sell_denom]
+        sell_qty = executable_high_ex / sell_unit_ex
+        gold_est = estimate_leg_gold(entry.id, 1.0, executable_low_ex) + estimate_leg_gold(
+            sell_denom, sell_qty, sell_unit_ex
+        )
+        units = 1 + math.ceil(sell_qty)
 
         notes = [
             (
@@ -323,7 +323,9 @@ def scan_cross_denomination_spreads(
                 title=f"Cross-Denomination Spread: {entry.name} ({cheaper_leg} -> {richer_leg})",
                 mechanism=ArbitrageMechanism.CROSS_DENOMINATION,
                 executable_in_hideout=True,
-                is_deterministic=True,
+                is_deterministic=False,
+                buy_denomination=buy_denom,
+                sell_denomination=sell_denom,
                 inputs=[f"1x {entry.name} via {cheaper_leg} (~{low_div:.3f} Div eq)"],
                 outputs=[
                     f"Sell 1x {entry.name} via {richer_leg} (~{high_div:.3f} Div eq{rate_hint})"
@@ -345,8 +347,8 @@ def scan_cross_denomination_spreads(
                         f"(~{executable_low_ex:.1f} Ex eq)."
                     ),
                     (
-                        f"List/sell 1x {entry.name} on the liquid {richer_leg} "
-                        f"({vol:.1f} Div volume)."
+                        f"List/sell 1x {entry.name} on the {richer_leg} "
+                        f"(~{sell_qty:.2f} {sell_denom} after slippage)."
                     ),
                 ],
                 risk_notes=notes,
@@ -531,7 +533,7 @@ def scan_deterministic_conversions(
             naive_apparent_spread_pct=5000.0,
             true_executable_spread_pct=None,
             explanation=(
-                "Reforging Bench 3-to-1 upgrades Lesser -> Normal -> Greater Runes ONLY; "
+                "Forgemaster's Bench 3-to-1 upgrades Lesser -> Normal -> Greater Runes ONLY; "
                 "3x Greater Runes CANNOT reforge into a Perfect Rune. Perfect Runes require "
                 "socketing a Greater Rune into disposable gear, overwriting with a Masterwork "
                 "Rune (100% deterministic), and extracting all sockets via Orb of Extraction."
@@ -698,7 +700,7 @@ def scan_deterministic_conversions(
                 opportunities.append(
                     ArbitrageOpportunity(
                         id=f"reforge_rune:{src_slug}",
-                        title=f"Reforging Bench 3-to-1: 3x {src_e.name} -> 1x {dst_e.name}",
+                        title=f"Forgemaster's Bench 3-to-1: 3x {src_e.name} -> 1x {dst_e.name}",
                         mechanism=ArbitrageMechanism.DETERMINISTIC_CONVERSION,
                         executable_in_hideout=True,
                         is_deterministic=True,
@@ -717,7 +719,7 @@ def scan_deterministic_conversions(
                         steps=[
                             f"Buy 3x {src_e.name} on Alva Currency Exchange.",
                             (
-                                f"Combine 3-to-1 at the hideout Reforging Bench into 1x "
+                                f"Combine 3-to-1 at the hideout Forgemaster's Bench into 1x "
                                 f"{dst_e.name} and sell."
                             ),
                         ],
@@ -734,7 +736,7 @@ def scan_deterministic_conversions(
             explanation=(
                 "Potent Liquid Melancholy / Ferocity / Contempt (EndgameDistilledEmotion1..3, "
                 "drop_level=65) are separate endgame Delirium boss drops and are NOT part of "
-                "the 10-tier DistilledEmotion1..10 Reforging Bench 3-to-1 ladder (which "
+                "the 10-tier DistilledEmotion1..10 Forgemaster's Bench 3-to-1 ladder (which "
                 "terminates at Concentrated Liquid Isolation)."
             ),
         )
@@ -770,7 +772,8 @@ def scan_deterministic_conversions(
                     ArbitrageOpportunity(
                         id=f"reforge_emotion:{src_slug}->{dst_slug}",
                         title=(
-                            f"Reforging Bench {label_prefix}: 3x {src_e.name} -> 1x {dst_e.name}"
+                            f"Forgemaster's Bench {label_prefix}: "
+                            f"3x {src_e.name} -> 1x {dst_e.name}"
                         ),
                         mechanism=ArbitrageMechanism.DETERMINISTIC_CONVERSION,
                         executable_in_hideout=True,
@@ -793,7 +796,7 @@ def scan_deterministic_conversions(
                                 f"{src_vol:.2f} Div vol) on Alva."
                             ),
                             (
-                                f"Reforge 3-to-1 at the hideout Reforging Bench into 1x "
+                                f"Reforge 3-to-1 at the hideout Forgemaster's Bench into 1x "
                                 f"{dst_e.name}."
                             ),
                             (
@@ -861,7 +864,7 @@ def scan_deterministic_conversions(
                                 f"Buy 9x {e8.name} on Alva (~{e8.quote.exalted:.1f} Ex each).",
                                 (
                                     f"Reforge 9x {e8.name} -> 3x {e9_name} -> 1x {e10.name} "
-                                    f"at the Reforging Bench."
+                                    f"at the Forgemaster's Bench."
                                 ),
                                 f"Sell 1x {e10.name} on Alva (~{out_10 / div_ex:.2f} Div).",
                             ],
@@ -952,13 +955,13 @@ def scan_deterministic_conversions(
                                 f"(~{entry_in.quote.exalted:.1f} Ex ea, {in_vol:.1f} Div vol)."
                             ),
                             (
-                                "Reforge 3-to-1 at the hideout Reforging Bench (keep Sibilant/"
+                                "Reforge 3-to-1 at the hideout Forgemaster's Bench (keep Sibilant/"
                                 "Reaver hits; re-feed cheap Flesh/Carapace/Neural misses!)."
                             ),
                         ],
                         risk_notes=[
                             (
-                                f"Computed using empirical non-uniform Reforging Bench weights "
+                                f"Computed using empirical non-uniform Forgemaster's Bench weights "
                                 f"(Sibilant 5.7%, Reaver 4.8%, Flesh/Carapace/Neural ~13.3% "
                                 f"each; ~{jackpot_prob * 100:.1f}% jackpot rate — run >= 20–30 "
                                 f"rolls to smooth variance)."
@@ -1083,21 +1086,35 @@ def scan_fragment_and_splinter_sets(
         """
     )
 
+    stack_entries: list[tuple[str, int, str]] = []
     for row in stack_rows:
         src_name = str(row["name"])
         props = json.loads(row["properties_json"])
         stack_size = int(props.get("stack_size") or 0)
         target_mid = str(props.get("full_stack_turns_into") or "")
         dst_name = id_to_name.get(target_mid, "")
-        if stack_size <= 0 or not dst_name:
-            continue
+        if stack_size > 0 and dst_name:
+            stack_entries.append((src_name, stack_size, dst_name))
 
+    if not stack_entries:
+        # Direct-datc64 1.0+ SQLite omits full_stack_turns_into from base_items.properties_json;
+        # keep only the 6 verified live PoE2 CurrencyItems stack combines.
+        stack_entries = [
+            ("Artificer's Shard", 10, "Artificer's Orb"),
+            ("Breach Splinter", 300, "Revelatory Wombgift"),
+            ("Chance Shard", 10, "Orb of Chance"),
+            ("Regal Shard", 10, "Regal Orb"),
+            ("Simulacrum Splinter", 300, "Simulacrum"),
+            ("Transmutation Shard", 10, "Orb of Transmutation"),
+        ]
+
+    for src_name, stack_size, dst_name in stack_entries:
         src_slug = resolve_entry_slug(src_name, resolved_snap)
         dst_slug = resolve_entry_slug(dst_name, resolved_snap)
         src_e = resolved_snap.entries_by_id.get(src_slug) if src_slug else None
         dst_e = resolved_snap.entries_by_id.get(dst_slug) if dst_slug else None
 
-        # Patch 0.5.5 trap: 300x Breach Splinter -> Revelatory Wombgift (NOT Breachstone!)
+        # PoE2 trap: 300x Breach Splinter -> Revelatory Wombgift (NOT Breachstone!)
         if src_slug == "breach-splinter":
             bs_e = resolved_snap.entries_by_id.get("breachstone")
             naive_pct: float | None = None
@@ -1112,7 +1129,7 @@ def scan_fragment_and_splinter_sets(
                     naive_apparent_spread_pct=naive_pct,
                     true_executable_spread_pct=None,
                     explanation=(
-                        "In PoE2 0.5.5, 300x Breach Splinters combine into a 'Revelatory "
+                        "In PoE2, 300x Breach Splinters combine into a 'Revelatory "
                         "Wombgift', NOT directly into a Breachstone! Maturing a Revelatory "
                         "Wombgift into a Breachstone at The Genesis Tree requires spending "
                         "non-tradeable Hiveblood (plus ~9,000+ Gold for 300 splinter units)."

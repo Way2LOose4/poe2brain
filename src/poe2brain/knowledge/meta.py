@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -21,6 +22,8 @@ from poe2brain.config import (
     get_pob2_paths,
 )
 from poe2brain.http import Poe2HttpClient, get_cached_json
+from poe2brain.i18n import translate_zh_query
+from poe2brain.i18n.slang import ASCENDANCY_ZH_ALIASES
 from poe2brain.knowledge.db import GamedataDB
 from poe2brain.knowledge.meta_catalog import (
     _ASCENDANCY_PROFILES as _ASCENDANCY_PROFILES,
@@ -41,6 +44,9 @@ from poe2brain.knowledge.meta_catalog import (
     ASCENDANCY_SHORTHAND_ALIASES as ASCENDANCY_SHORTHAND_ALIASES,
 )
 from poe2brain.knowledge.meta_catalog import (
+    CATALOG_1_0_NEW_CLASSES as CATALOG_1_0_NEW_CLASSES,
+)
+from poe2brain.knowledge.meta_catalog import (
     POE1_OR_UNRELEASED_TRAP_CLASSES as POE1_OR_UNRELEASED_TRAP_CLASSES,
 )
 from poe2brain.knowledge.meta_catalog import (
@@ -55,7 +61,7 @@ from poe2brain.knowledge.meta_catalog import (
 from poe2brain.knowledge.tree import (
     PassiveTree,
     extract_granted_skill_fields,
-    load_passive_tree,
+    load_knowledge_passive_tree,
     parse_lua_skill_entries,
     resolve_tree_source,
 )
@@ -191,6 +197,8 @@ class AscendancyShareEntry(Poe2Model):
     share_pct: float
     character_count: int
     trend: int = 0
+    lv90_share_pct: float | None = None
+    lv90_to_all_ratio: float | None = None
 
 
 class ClassShareEntry(Poe2Model):
@@ -240,6 +248,8 @@ class AscendancyTierEntry(Poe2Model):
     tier: Literal["S", "A", "B", "C"]
     composite_score: float
     sc_share_pct: float = 0.0
+    sc_lv90_share_pct: float | None = None
+    lv90_to_all_ratio: float | None = None
     hc_share_pct: float = 0.0
     ssf_share_pct: float = 0.0
     hcssf_share_pct: float = 0.0
@@ -324,13 +334,47 @@ def _mode_for_league_name(
     return "sc_trade"
 
 
+def compute_ascendancy_cohort_shares(
+    *,
+    asc_counts: Mapping[str, int],
+    sampled_total: int,
+    lv90_asc_counts: Mapping[str, int],
+    lv90_total: int,
+    asc_to_class: Mapping[str, str],
+) -> list[AscendancyShareEntry]:
+    """Compute all-character and level-90+ ascendancy shares using the same population rule.
+
+    Both denominators count every sampled character in their cohort (including unascended
+    characters), while numerators count only characters with named ascendancies. When no
+    level-90+ characters are present (`lv90_total <= 0`), `lv90_share_pct` stays `None`.
+    """
+    denom = max(1, int(sampled_total))
+    lv90_denom = int(lv90_total)
+    return [
+        AscendancyShareEntry(
+            ascendancy_name=asc,
+            class_name=asc_to_class[asc],
+            share_pct=round((cnt / denom) * 100.0, 2),
+            lv90_share_pct=(
+                round((lv90_asc_counts.get(asc, 0) / lv90_denom) * 100.0, 2)
+                if lv90_denom > 0
+                else None
+            ),
+            character_count=cnt,
+            trend=0,
+        )
+        for asc, cnt in sorted(asc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+
 class MetaService:
-    """PoE2 Patch 0.5.5 Class/Ascendancy Inspector & Live Ladder/Economy Meta Service."""
+    """PoE2 Class/Ascendancy Inspector & Live Ladder/Economy Meta Service."""
 
     def __init__(
         self,
         *,
         tree_path: Path | str | None = None,
+        db_path: Path | str | None = None,
         http_client: Poe2HttpClient | None = None,
         economy_service: EconomyService | None = None,
         cache_dir: Path | None = None,
@@ -341,6 +385,7 @@ class MetaService:
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._tree_path = Path(tree_path).expanduser() if tree_path is not None else None
+        self._db_path = Path(db_path).expanduser() if db_path is not None else None
         self._owns_http = http_client is None
         self.http_client = http_client or Poe2HttpClient()
         self._owns_econ = economy_service is None
@@ -381,6 +426,13 @@ class MetaService:
         self._ensure_tree_loaded()
         return self._passive_tree.tree_version if self._passive_tree is not None else "unknown"
 
+    @property
+    def tree_source(self) -> str:
+        self._ensure_tree_loaded()
+        if self._passive_tree is None:
+            return "unknown"
+        return self._passive_tree.tree_source or f"PoB2 TreeData/{self._passive_tree.tree_version}"
+
     def get_tree(self) -> PassiveTree:
         self._ensure_tree_loaded()
         assert self._passive_tree is not None
@@ -390,7 +442,7 @@ class MetaService:
         if self._loaded_tree:
             return
 
-        tree = load_passive_tree(self._tree_path)
+        tree = load_knowledge_passive_tree(self._tree_path, db_path=self._db_path)
         self._passive_tree = tree
 
         classes_out: dict[str, ClassSummary] = {}
@@ -460,7 +512,20 @@ class MetaService:
                 notables.sort(key=lambda n: n.name)
                 smalls.sort(key=lambda s: (s.name, s.node_id))
 
-                profile = _ASCENDANCY_PROFILES.get(ainfo.name, {})
+                profile = (
+                    _ASCENDANCY_PROFILES.get(ainfo.name)
+                    or _ASCENDANCY_PROFILES.get(f"The {ainfo.name}")
+                    or _ASCENDANCY_PROFILES.get(ainfo.name.removeprefix("The "))
+                    or next(
+                        (
+                            prof
+                            for prof_name, prof in _ASCENDANCY_PROFILES.items()
+                            if _norm_key(prof_name.removeprefix("The "))
+                            == _norm_key(ainfo.name.removeprefix("The "))
+                        ),
+                        {},
+                    )
+                )
                 detail = AscendancyDetail(
                     name=ainfo.name,
                     class_name=cinfo.name,
@@ -499,10 +564,26 @@ class MetaService:
         self._asc_details_by_name = details_out
         self._asc_to_class = asc_to_class
         self._norm_to_asc = {_norm_key(k): k for k in details_out}
+        for detail in details_out.values():
+            if detail.internal_id:
+                self._norm_to_asc[_norm_key(detail.internal_id)] = detail.name
+        stripped_to_live = {_norm_key(k.removeprefix("The ")): k for k in details_out}
+        for norm_s, live_name in stripped_to_live.items():
+            self._norm_to_asc.setdefault(norm_s, live_name)
         for alias, target_asc in ASCENDANCY_SHORTHAND_ALIASES.items():
-            if target_asc in details_out:
-                self._norm_to_asc[_norm_key(alias)] = target_asc
+            live_target = (
+                target_asc
+                if target_asc in details_out
+                else stripped_to_live.get(_norm_key(target_asc.removeprefix("The ")))
+            )
+            if live_target is not None:
+                self._norm_to_asc[_norm_key(alias)] = live_target
         self._norm_to_class = {_norm_key(k): k for k in classes_out}
+        # Longer names consume overlapping terms such as Lich in Abyssal Lich.
+        names = sorted((k.removeprefix("The ") for k in details_out), key=len, reverse=True)
+        self._asc_names = re.compile(
+            r"\b(?:" + "|".join(map(re.escape, names)) + r")\b(?!['’]s\b)", re.I
+        )
         self._loaded_tree = True
 
     _SKIP_CONST_STATS: frozenset[str] = _SKIP_CONST_STATS
@@ -515,7 +596,7 @@ class MetaService:
 
         # Primary: read pre-parsed `granted_skills` from SQLite gamedata (sub-millisecond).
         try:
-            with GamedataDB(auto_sync=False) as db:
+            with GamedataDB(self._db_path, auto_sync=False) as db:
                 has_tbl = db.query_one(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='granted_skills'"
                 )
@@ -671,7 +752,7 @@ class MetaService:
         return out
 
     def list_classes(self, *, blind: bool = False) -> list[ClassSummary]:
-        """List all 8 playable PoE2 Patch 0.5.5 classes and their 23 Ascendancies."""
+        """List all playable PoE2 classes and their Ascendancies."""
         self._ensure_tree_loaded()
         classes = list(self._classes_by_name.values())
         if not blind:
@@ -683,15 +764,58 @@ class MetaService:
             for c in classes
         ]
 
+    @staticmethod
+    def _build_catalog_1_0_detail(cls_name: str, asc_name: str) -> AscendancyDetail:
+        spec = CATALOG_1_0_NEW_CLASSES[cls_name]
+        prof = _ASCENDANCY_PROFILES.get(asc_name, {})
+        return AscendancyDetail(
+            name=asc_name,
+            class_name=cls_name,
+            class_id=int(spec["class_id"]),
+            internal_id=asc_name,
+            notable_count=0,
+            small_passive_count=0,
+            choice_option_count=0,
+            notable_names=[],
+            granted_skills=[],
+            archetype_summary=str(prof.get("summary") or ""),
+            base_str=int(spec["base_str"]),
+            base_dex=int(spec["base_dex"]),
+            base_int=int(spec["base_int"]),
+            meta_archetypes=list(prof.get("archetypes") or []),
+            notables=[],
+            small_passives=[],
+        )
+
+    @classmethod
+    def _lookup_catalog_1_0_class(cls, norm: str) -> tuple[str, list[AscendancyDetail]] | None:
+        for cls_name, spec in CATALOG_1_0_NEW_CLASSES.items():
+            if _norm_key(cls_name) == norm:
+                return cls_name, [
+                    cls._build_catalog_1_0_detail(cls_name, asc_name)
+                    for asc_name in spec["ascendancies"]
+                ]
+        return None
+
+    @classmethod
+    def _lookup_catalog_1_0_asc(cls, norm: str) -> tuple[str, AscendancyDetail] | None:
+        target_alias = ASCENDANCY_SHORTHAND_ALIASES.get(norm)
+        for cls_name, spec in CATALOG_1_0_NEW_CLASSES.items():
+            for asc_name in spec["ascendancies"]:
+                if (
+                    norm in (_norm_key(asc_name), _norm_key(asc_name.removeprefix("The ")))
+                    or target_alias == asc_name
+                ):
+                    return cls_name, cls._build_catalog_1_0_detail(cls_name, asc_name)
+        return None
+
     def list_ascendancies(
         self,
         class_name: str | None = None,
         *,
         blind: bool = False,
     ) -> list[AscendancySummary]:
-        """List all 23 PoE2 Patch 0.5.5 Ascendancies (or filter by base class name)."""
-        from poe2brain.knowledge.zh_aliases import translate_zh_query
-
+        """List all playable PoE2 Ascendancies (or filter by base class name)."""
         self._ensure_tree_loaded()
         if class_name:
             q_cls = translate_zh_query(class_name.strip())
@@ -703,6 +827,13 @@ class MetaService:
                 )
             resolved_cls = self._norm_to_class.get(norm)
             if resolved_cls is None:
+                cat_cls = self._lookup_catalog_1_0_class(norm)
+                if cat_cls is not None:
+                    ascs = [
+                        AscendancySummary.model_validate(d.model_dump())
+                        for d in cat_cls[1]
+                    ]
+                    return [self._strip_blind_summary(a) for a in ascs] if blind else ascs
                 if norm in POE1_OR_UNRELEASED_TRAP_CLASSES:
                     raise LookupError(POE1_OR_UNRELEASED_TRAP_CLASSES[norm])
                 raise LookupError(
@@ -717,6 +848,15 @@ class MetaService:
             out.extend(cls_summary.ascendancies)
         return [self._strip_blind_summary(a) for a in out] if blind else out
 
+    def match_ascendancy(self, translated_query: str) -> str | None:
+        """Match a live tree name, shorthand, or a single ascendancy in a build question."""
+        self._ensure_tree_loaded()
+        exact = self._norm_to_asc.get(_norm_key(translated_query))
+        if exact:
+            return exact
+        names = {_norm_key(m) for m in self._asc_names.findall(translated_query)}
+        return self._norm_to_asc.get(names.pop()) if len(names) == 1 else None
+
     def inspect_ascendancy(
         self,
         name_or_class: str,
@@ -725,10 +865,9 @@ class MetaService:
         diff_from: str | None = None,
     ) -> AscendancyInspection:
         """Inspect a PoE2 Ascendancy (or all Ascendancies of a base Class) with full notables."""
-        from poe2brain.knowledge.zh_aliases import translate_zh_query
-
         self._ensure_tree_loaded()
-        q_clean = translate_zh_query(name_or_class.strip())
+        raw = name_or_class.strip()
+        q_clean = ASCENDANCY_ZH_ALIASES.get(raw) or translate_zh_query(raw)
         if not q_clean:
             raise ValueError("Ascendancy or class query cannot be empty.")
 
@@ -760,7 +899,7 @@ class MetaService:
             )
 
         # Exact or alias match on Ascendancy (live PassiveTree always wins over trap list)
-        asc_match = self._norm_to_asc.get(norm)
+        asc_match = self.match_ascendancy(q_clean)
         if asc_match is not None:
             detail = self._asc_details_by_name[asc_match]
             return _finalize("ascendancy", detail.class_name, [detail])
@@ -770,6 +909,14 @@ class MetaService:
             cls_summary = self._classes_by_name[cls_match]
             details = [self._asc_details_by_name[a.name] for a in cls_summary.ascendancies]
             return _finalize("class", cls_match, details)
+
+        cat_asc = self._lookup_catalog_1_0_asc(norm)
+        if cat_asc is not None:
+            return _finalize("ascendancy", cat_asc[0], [cat_asc[1]])
+
+        cat_cls = self._lookup_catalog_1_0_class(norm)
+        if cat_cls is not None:
+            return _finalize("class", cat_cls[0], cat_cls[1])
 
         if norm in POE1_OR_UNRELEASED_TRAP_CLASSES:
             raise LookupError(POE1_OR_UNRELEASED_TRAP_CLASSES[norm])
@@ -826,7 +973,7 @@ class MetaService:
     ) -> tuple[str, str | None] | None:
         """Map ladder `class` string to `(base_class, ascendancy | None)`, rejecting PoE1."""
         self._ensure_tree_loaded()
-        norm = _norm_key(raw_class)
+        norm = _norm_key(translate_zh_query(raw_class))
         if not norm:
             return None
         if norm in self._norm_to_asc:
@@ -834,6 +981,12 @@ class MetaService:
             return self._asc_to_class[asc], asc
         if norm in self._norm_to_class:
             return self._norm_to_class[norm], None
+        cat_asc = self._lookup_catalog_1_0_asc(norm)
+        if cat_asc is not None:
+            return cat_asc[0], cat_asc[1].name
+        cat_cls = self._lookup_catalog_1_0_class(norm)
+        if cat_cls is not None:
+            return cat_cls[0], None
         if norm in POE1_OR_UNRELEASED_TRAP_CLASSES:
             return None
         return None
@@ -960,17 +1113,19 @@ class MetaService:
 
         sampled = len(parsed_rows)
         total_chars = int(raw.get("total") or sampled)
+        lv90_rows = [r for r in parsed_rows if r.level >= 90]
+        lv90_counts: dict[str, int] = defaultdict(int)
+        for r in lv90_rows:
+            if r.ascendancy_name:
+                lv90_counts[str(r.ascendancy_name)] += 1
 
-        asc_shares = [
-            AscendancyShareEntry(
-                ascendancy_name=asc,
-                class_name=self._asc_to_class[asc],
-                share_pct=round((cnt / sampled) * 100.0, 2),
-                character_count=cnt,
-                trend=0,
-            )
-            for asc, cnt in sorted(asc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
+        asc_shares = compute_ascendancy_cohort_shares(
+            asc_counts=asc_counts,
+            sampled_total=sampled,
+            lv90_asc_counts=lv90_counts,
+            lv90_total=len(lv90_rows),
+            asc_to_class=self._asc_to_class,
+        )
         cls_shares = [
             ClassShareEntry(
                 class_name=cls_nm,
@@ -1202,6 +1357,8 @@ class MetaService:
     def _compute_ascendancy_rankings(
         self,
         mode_map: Mapping[str, LadderModeSnapshot],
+        *,
+        lv90_shares: Mapping[str, float] | None = None,
     ) -> list[AscendancyTierEntry]:
         self._ensure_tree_loaded()
 
@@ -1216,28 +1373,67 @@ class MetaService:
         ssf_map = _share_lookup("ssf")
         hcssf_map = _share_lookup("hc_ssf")
 
+        # Resolve Softcore Trade 90+ share % when provided explicitly or computed on
+        # full-population `sc_trade` snapshot entries (never from truncated 10-row `xp_leaders`).
+        resolved_lv90: dict[str, float] = (
+            {str(k): float(v) for k, v in lv90_shares.items()} if lv90_shares else {}
+        )
+        lv90_complete = bool(
+            lv90_shares
+            and all(asc in resolved_lv90 for asc in self._asc_details_by_name)
+        )
+        sc_snap = mode_map.get("sc_trade")
+        if sc_snap is not None and not resolved_lv90:
+            entries_with_lv90 = [
+                entry
+                for entry in sc_snap.ascendancy_shares
+                if entry.lv90_share_pct is not None
+            ]
+            if entries_with_lv90:
+                for entry in entries_with_lv90:
+                    resolved_lv90[entry.ascendancy_name] = float(entry.lv90_share_pct)  # type: ignore[arg-type]
+                if len(entries_with_lv90) == len(sc_snap.ascendancy_shares):
+                    lv90_complete = True
+
         scored_entries: list[tuple[float, str, dict[str, Any]]] = []
         for asc_name, detail in self._asc_details_by_name.items():
             sc_pct = sc_map.get(asc_name, 0.0)
             hc_pct = hc_map.get(asc_name, 0.0)
             ssf_pct = ssf_map.get(asc_name, 0.0)
             hcssf_pct = hcssf_map.get(asc_name, 0.0)
+            if resolved_lv90:
+                sc_lv90_pct = resolved_lv90.get(
+                    asc_name, 0.0 if lv90_complete else None
+                )
+            else:
+                sc_lv90_pct = None
+            lv90_ratio = (
+                round(sc_lv90_pct / max(sc_pct, 0.25), 2)
+                if (sc_lv90_pct is not None and (sc_pct > 0.0 or sc_lv90_pct > 0.0))
+                else None
+            )
 
             prof = _ASCENDANCY_PROFILES.get(asc_name, {})
             boss_base = float(prof.get("boss_bonus", 7.8))
             map_base = float(prof.get("map_bonus", 7.8))
 
-            # Log-damped ladder share components + mechanical breadth across SC, HC, and SSF
-            sc_pts = min(38.0, sc_pct * 2.1 if sc_pct <= 12.0 else 25.2 + (sc_pct - 12.0) * 0.64)
-            hc_pts = min(24.0, hc_pct * 1.45)
-            ssf_pts = min(18.0, (ssf_pct * 0.95) + (hcssf_pct * 0.45))
+            # Pure Softcore Trade composite (0% HC/SSF weight): SC share + 90+/All climb ratio
+            sc_pts = min(56.0, sc_pct * 3.1 if sc_pct <= 12.0 else 37.2 + (sc_pct - 12.0) * 0.95)
+            climb_pts = 0.0
+            if sc_lv90_pct is not None and lv90_ratio is not None:
+                if lv90_ratio >= 1.0:
+                    climb_pts = min(26.0, (lv90_ratio - 1.0) * 6.5) + min(
+                        18.0, sc_lv90_pct * 0.95
+                    )
+                else:
+                    climb_pts = max(-18.0, (lv90_ratio - 1.0) * 20.0)
             mech_pts = (boss_base + map_base) * 1.05
-            composite = round(sc_pts + hc_pts + ssf_pts + mech_pts, 2)
+            composite = round(max(0.0, sc_pts + climb_pts + mech_pts), 2)
 
             hc_score = hc_pct * 1.5 + hcssf_pct * 0.8 + (boss_base - 7.5) * 3.0
             ssf_score = ssf_pct * 1.6 + hcssf_pct * 0.7 + (map_base - 7.5) * 2.5
-            boss_score = boss_base * 10.0 + min(12.0, sc_pct * 0.5 + hc_pct * 0.4)
-            map_score = map_base * 10.0 + min(12.0, sc_pct * 0.6 + ssf_pct * 0.3)
+            boss_score = boss_base * 10.0 + min(12.0, sc_pct * 0.75)
+            map_score = map_base * 10.0 + min(12.0, sc_pct * 0.85)
 
             scored_entries.append(
                 (
@@ -1246,6 +1442,8 @@ class MetaService:
                     {
                         "detail": detail,
                         "sc_pct": sc_pct,
+                        "sc_lv90_pct": round(sc_lv90_pct, 2) if sc_lv90_pct is not None else None,
+                        "lv90_ratio": lv90_ratio,
                         "hc_pct": hc_pct,
                         "ssf_pct": ssf_pct,
                         "hcssf_pct": hcssf_pct,
@@ -1271,6 +1469,8 @@ class MetaService:
                     tier=overall_tier,
                     composite_score=comp_score,
                     sc_share_pct=round(meta["sc_pct"], 2),
+                    sc_lv90_share_pct=meta["sc_lv90_pct"],
+                    lv90_to_all_ratio=meta["lv90_ratio"],
                     hc_share_pct=round(meta["hc_pct"], 2),
                     ssf_share_pct=round(meta["ssf_pct"], 2),
                     hcssf_share_pct=round(meta["hcssf_pct"], 2),
@@ -1324,7 +1524,7 @@ class MetaService:
                     for k, v in modes_raw.items()
                     if isinstance(v, Mapping)
                 }
-            except Exception:
+            except (httpx.HTTPError, OSError, ValueError, TypeError):
                 continue
         return None
 

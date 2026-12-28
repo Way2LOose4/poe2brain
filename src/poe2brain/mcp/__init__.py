@@ -2,33 +2,18 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
-from typing import Any
+from poe2brain.mcp.stdio import main
 
-# Register all 6 pillar modules in canonical order so _MCP_TOOL_REGISTRY stays deterministic.
-from poe2brain.mcp import common  # isort: skip
-from poe2brain.mcp import knowledge_tools  # isort: skip
-from poe2brain.mcp import pob_tools  # isort: skip
-from poe2brain.mcp import trade_tools  # isort: skip
-from poe2brain.mcp import crafting_tools  # isort: skip
-from poe2brain.mcp import ninja_tools  # isort: skip
-from poe2brain.mcp import filter_tools  # isort: skip
-from poe2brain.mcp.common import _MCP_TOOL_REGISTRY, get_mcp_server, main  # isort: skip
-
-__all__ = [
-    "_MCP_TOOL_REGISTRY",
-    "common",
-    "crafting_tools",
-    "filter_tools",
-    "get_mcp_server",
-    "knowledge_tools",
-    "main",
-    "ninja_tools",
-    "pob_tools",
-    "trade_tools",
-]
+__all__ = ["get_mcp_server", "main"]
 
 
-def __getattr__(name: str) -> Any:
-    if name == "mcp":
-        return get_mcp_server()
+def __getattr__(name: str) -> object:
+    if name == "_MCP_TOOL_REGISTRY":
+        from poe2brain.mcp.common import full_registry
+
+        return full_registry()
+    if name in {"mcp", "get_mcp_server"}:
+        from poe2brain.mcp.common import get_mcp_server
+
+        return get_mcp_server() if name == "mcp" else get_mcp_server
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

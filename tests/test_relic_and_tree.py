@@ -27,6 +27,7 @@ from poe2brain.knowledge.relic import (
     run_relic_tool,
     split_multi_item_clipboard,
 )
+from poe2brain.knowledge.tree import PassiveTree, load_passive_tree_from_sqlite
 from poe2brain.pob.service import BuildService
 from poe2brain.pob.tree_ops import (
     MAX_WEAPON_SET_POINTS,
@@ -35,9 +36,12 @@ from poe2brain.pob.tree_ops import (
     WeaponSetTreeReport,
     analyze_weapon_set_tree,
     load_passive_tree_graph,
+    path_to_node,
     prune_passive_nodes,
     rank_passive_wheels,
+    reachable_within,
     run_tree_tool,
+    search_passive_tree,
 )
 from poe2brain.pob.upgrades import estimate_poe2_gold_respec
 
@@ -262,18 +266,30 @@ def test_pack_relics_honour_res_cap_stops_stacking_redundant_honour_res() -> Non
                 "relic_quantity_pct": 19,
                 "movement_speed_pct": 9,
             }
-            for i in range(1, 10)
+            for i in range(1, 6)
+        ],
+        *[
+            {
+                "name": f"Quant Seal #{i}",
+                "base": "Seal Relic",
+                "relic_quantity_pct": 19,
+                "movement_speed_pct": 9,
+            }
+            for i in range(1, 3)
         ],
     ]
     rep_mixed = pack_relics(candidates=mixed_cands, goal="quant_farm", altar="full")
     _assert_valid_2d_placement(rep_mixed)
     placed_hr_tapestries = [p for p in rep_mixed.placed if p.relic_base == "Tapestry Relic"]
-    placed_urns = [p for p in rep_mixed.placed if p.relic_base == "Urn Relic"]
+    placed_smalls = [p for p in rep_mixed.placed if p.relic_base in ("Urn Relic", "Seal Relic")]
+    assert rep_mixed.cols == 5 and rep_mixed.rows == 4
+    assert rep_mixed.usable_cells == 18
+    assert rep_mixed.blocked_cells == [(0, 0), (4, 0)]
     assert len(placed_hr_tapestries) == 2
-    assert len(placed_urns) == 9
-    assert rep_mixed.cells_used == 24
+    assert len(placed_smalls) == 6
+    assert rep_mixed.cells_used == 18
     assert rep_mixed.totals.honour_resistance_capped == 75.0
-    assert rep_mixed.totals.relic_quantity_pct == 171.0
+    assert rep_mixed.totals.relic_quantity_pct == 114.0
 
     cap_raise = pack_relics(
         candidates=[
@@ -312,7 +328,10 @@ def test_plan_relics_goals_pack_and_compile_verified_stash_regex(goal: str) -> N
     rep = plan_relics(goal, altar="full")
     _assert_valid_2d_placement(rep.packed_altar)
     assert rep.packed_altar.exact_optimal is True
-    assert rep.packed_altar.cells_used == 24
+    assert rep.packed_altar.cols == 5 and rep.packed_altar.rows == 4
+    assert rep.packed_altar.usable_cells == 18
+    assert rep.packed_altar.blocked_cells == [(0, 0), (4, 0)]
+    assert rep.packed_altar.cells_used == 18
     assert rep.packed_altar.totals.honour_resistance_capped == 75.0
     assert rep.shape_odds
     for odds in rep.shape_odds:
@@ -339,8 +358,11 @@ def test_plan_relics_goals_pack_and_compile_verified_stash_regex(goal: str) -> N
         assert rep.packed_altar.totals.max_honour_pct >= 150.0
         assert rep.packed_altar.totals.merchant_choices >= 2
     elif goal == "quant_farm":
+        # 2 Medium HR relics (6 cells) + 6 Small Quant relics (12 cells) = 18/18 slots;
+        # upper-quartile 19% rolls sum to 114% (6x max-rolled 20% hits >=120% Zarokh breakpoint).
+        assert rep.packed_altar.totals.relic_quantity_pct >= 114.0
         assert (
-            rep.packed_altar.totals.relic_quantity_pct >= POE2_ZAROKH_DOUBLE_UNIQUE_QUANT_BREAKPOINT
+            POE2_ZAROKH_DOUBLE_UNIQUE_QUANT_BREAKPOINT == 120.0
         )
         assert rep.packed_altar.totals.merchant_choices >= 1
         assert rep.packed_altar.totals.movement_speed_pct >= 50.0
@@ -986,10 +1008,104 @@ def test_analyze_weapon_set_tree_and_run_tree_tool(tmp_path: Path) -> None:
         run_tree_tool(svc, mode="unknown")  # type: ignore[arg-type]
 
 
+def test_live_tree_regions_cover_all_ten_classes_and_isolated_nodes() -> None:
+    graph = load_passive_tree_from_sqlite()
+    assert graph.tree_version == "1_0"
+    assert set(graph.class_regions) == {
+        i for i, node in graph.nodes.items() if not node.is_ascendancy
+    }
+    for name, info in graph.classes.items():
+        assert info.start_node_id is not None
+        assert name in graph.class_regions[info.start_node_id]
+        assert graph.search(class_region=name)
+    shadow = {n.node_id for n in graph.search(class_region="shadow")}
+    assert shadow == {n.node_id for n in graph.search(class_region="Monk")}
+    duelist = {n.node_id: n.name for n in graph.search(class_region="Duelist")}
+    mercenary = {n.node_id: n.name for n in graph.search(class_region="Mercenary")}
+    assert duelist.keys() == mercenary.keys()
+    assert duelist[59915] == "Attack Damage"
+    assert mercenary[59915] == "Projectile Damage"
+
+
+def test_tree_region_distance_ties_and_no_travel_through_other_starts() -> None:
+    graph = PassiveTree.from_raw_dict(
+        {
+            "nodes": {
+                "1": {"classesStart": ["Shadow", "Monk"], "out": [2]},
+                "2": {"name": "Attack", "out": [3]},
+                "3": {"name": "Attack", "out": [4]},
+                "4": {"name": "Attack", "out": [5]},
+                "5": {"classesStart": ["Duelist"], "out": [6]},
+                "6": {"name": "Attack"},
+            }
+        }
+    )
+    assert [n.node_id for n in graph.search("attack", class_region="Monk")] == [2, 3]
+    assert [n.node_id for n in graph.search("attack", class_region="Duelist")] == [4, 6]
+    assert graph.shortest_path_between_nodes(1, 4) == [1, 2, 3, 4]
+    assert graph.shortest_path_between_nodes(4, 1) == [4, 3, 2, 1]
+    assert graph.shortest_path_between_nodes(1, 6) is None
+    assert graph.reachable_within({1, 4}, 1) == {2: 1, 3: 1}
+    assert graph.reachable_within({1}, 0) == {}
+
+
+def test_build_path_and_region_search_use_active_passives(tmp_path: Path) -> None:
+    tree_file = _write_synthetic_tree_json(tmp_path / "tree.json")
+    raw = json.loads(tree_file.read_text())
+    raw["nodes"]["200"]["isFreeAllocate"] = True
+    tree_file.write_text(json.dumps(raw))
+    summary = _make_sample_summary()
+    summary["tree"]["allocatedNodeIds"].append(100)
+    summary["tree"]["weaponSet3NodeIds"] = [100]
+    svc = BuildService(bridge=FakeTreePobBridge(level=92, summary=summary))
+    assert reachable_within(svc, 1, tree_path=tree_file) == {100: 1, 200: 1, 300: 1}
+    hits = search_passive_tree(
+        svc, "lightning", class_region="Sorceress", reachable_within=1, tree_path=tree_file
+    )
+    assert [n.node_id for n in hits] == [100]
+    assert path_to_node(svc, 101, tree_path=tree_file) == {
+        "path_node_ids": [100, 101],
+        "point_cost": 2,
+    }
+    assert path_to_node(svc, 201, tree_path=tree_file) == {
+        "path_node_ids": [200, 201],
+        "point_cost": 1,
+    }
+    assert path_to_node(svc, 3, tree_path=tree_file) == {"path_node_ids": [], "point_cost": 0}
+    assert path_to_node(svc, 901, tree_path=tree_file) == {
+        "path_node_ids": None,
+        "point_cost": None,
+    }
+
+
+def test_weapon_set_audit_checks_each_alternate_once(tmp_path: Path) -> None:
+    tree_file = _write_synthetic_tree_json(tmp_path / "tree.json")
+    summary = _make_sample_summary()
+    swap = summary["weaponSwap"]
+    swap["weaponSetCount"] = 3
+    swap["weaponSet3Passives"] = 19
+    swap["alternateSets"] = [
+        {"set": 2, "stats": swap["alternateStats"]},
+        {"set": 3, "stats": {**swap["alternateStats"], "ReqDex": 80, "TotalEHP": 20000}},
+    ]
+    summary["skills"]["socketGroups"][3]["weaponSet"] = "Set 3"
+    svc = BuildService(bridge=FakeTreePobBridge(level=92, summary=summary))
+    report = analyze_weapon_set_tree(svc, tree_path=tree_file)
+    assert report.ws3_skills == ["Comet"]
+    assert report.ws3_unused_points == report.unused_weapon_set_capacity == 5
+    warnings = "\n".join(report.warnings)
+    for ws in (2, 3):
+        assert warnings.count(f"Set {ws} over-reserves Spirit") == 1
+        assert warnings.count(f"Set {ws} drops TotalEHP") == 1
+    assert "Set 3 fails attribute requirements" in warnings
+    assert "WS3=19" in warnings
+    assert "Set 2 leaves 11" in warnings
+
+
 def test_real_pob2_tree_json_loads_cleanly_if_installed() -> None:
     graph = load_passive_tree_graph()
     if graph is None:
-        pytest.skip("Local PoB2 0_5/tree.json not bootstrapped in this environment")
+        pytest.skip("Local PoB2 TreeData not bootstrapped in this environment")
     assert len(graph.nodes) > 3000
     assert sum(1 for v in graph.group_notables.values() if len(v) >= 2) > 100
     class_starts = [nid for nid, info in graph.nodes.items() if info.is_class_start]
@@ -1009,7 +1125,7 @@ def test_classify_skill_roles_sqlite_backed_and_fallback() -> None:
         "Blink": "mobility",
         "Herald of Thunder": "persistent",
         "Cast on Critical": "persistent",
-        "Conductivity": "curse_mark",  # legacy fallback when absent from 0.5.5 SQLite
+        "Conductivity": "curse_mark",  # legacy fallback when absent from SQLite
     }
     for skill, role in expected.items():
         assert classify_skill_role(skill) == role, f"{skill} classified unexpectedly"
@@ -1023,3 +1139,33 @@ def test_classify_skill_roles_sqlite_backed_and_fallback() -> None:
         "mobility": ["Pounce", "Blink"],
         "persistent": ["Herald of Thunder", "Cast on Critical"],
     }
+
+
+def test_pack_relics_raising_cap_unlocks_already_packed_resistance() -> None:
+    report = pack_relics(
+        candidates=[
+            {"base": "Seal Relic", "honour_resistance": 40},
+            {"base": "Seal Relic", "honour_resistance": 40},
+            {"base": "Seal Relic", "max_honour_pct": 30},
+            {"base": "Seal Relic", "max_honour_res_bonus": 5},
+        ],
+        goal="balanced",
+        cols=6,
+        rows=1,
+    )
+    assert report.exact_optimal
+    assert report.objective_score == 424.0
+    assert report.totals.honour_resistance_capped == 80
+
+
+def test_class_region_does_not_route_through_mastery_art() -> None:
+    import gzip
+
+    from poe2brain.config import BUNDLED_DATA_DIR
+    from poe2brain.knowledge.tree import parse_lua_table
+
+    # SQLite omits image nodes. The bundled Lua graph keeps them.
+    with gzip.open(BUNDLED_DATA_DIR / "tree_1_0.lua.gz", "rt", encoding="utf-8") as src:
+        tree = PassiveTree.from_raw_dict(parse_lua_table(src.read()), tree_version="1_0")
+    assert tree.nodes[48290].is_only_image
+    assert set(tree.class_regions[49088]) == {"Shadow", "Monk"}

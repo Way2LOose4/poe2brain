@@ -60,6 +60,29 @@ def _parse_int_stat(val: Any, default: int = 0) -> int:
     return default
 
 
+def _parse_resist_overcap(
+    stats_dict: Mapping[str, Any],
+    elem: str,
+) -> float | None:
+    snake_key = f"{elem.lower()}_resist_overcap"
+    lua_key = f"{elem}ResistOverCap"
+    raw_val = stats_dict.get(snake_key)
+    if raw_val is None:
+        raw_val = stats_dict.get(lua_key)
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        return round(float(raw_val), 1)
+    total_raw = stats_dict.get(f"{elem}ResistTotal")
+    cap_raw = stats_dict.get(f"{elem}ResistMax")
+    if (
+        isinstance(total_raw, (int, float))
+        and not isinstance(total_raw, bool)
+        and isinstance(cap_raw, (int, float))
+        and not isinstance(cap_raw, bool)
+    ):
+        return round(max(0.0, float(total_raw) - float(cap_raw)), 1)
+    return None
+
+
 def _to_build_stats(
     stats_dict: Mapping[str, Any],
     *,
@@ -68,6 +91,9 @@ def _to_build_stats(
     tree: Mapping[str, Any] | None = None,
     config: Mapping[str, Any] | None = None,
     items: Sequence[Any] | Mapping[str, Any] | None = None,
+    unmodeled_1_0_elements: Sequence[str] | None = None,
+    renamed_gems_1_0: Sequence[str] | None = None,
+    quality_clamped_items: Sequence[Mapping[str, Any]] | None = None,
 ) -> BuildStats:
     calc_skill_group = stats_dict.get(
         "CalculatedSkillGroup", stats_dict.get("calculated_skill_group")
@@ -88,7 +114,12 @@ def _to_build_stats(
             dict.fromkeys(
                 n["name"]
                 for n in tree.get("ascendancyNodes", [])
-                if n.get("name") and (n.get("type") == "Notable" or n.get("isMultipleChoiceOption"))
+                if n.get("name")
+                and (
+                    n.get("type") == "Notable"
+                    or n.get("isMultipleChoiceOption")
+                    or n.get("isMultipleChoiceVariant")
+                )
             )
         )
         for ks in tree.get("keystones") or []:
@@ -109,10 +140,11 @@ def _to_build_stats(
         )
         or 0.0
     )
+    block = float(stats_dict.get("block_chance", stats_dict.get("BlockChance", 0.0)))
     eff_block = float(
         stats_dict.get(
             "effective_block_chance",
-            stats_dict.get("EffectiveBlockChance", stats_dict.get("BlockChance", 0.0)),
+            stats_dict.get("EffectiveBlockChance", block),
         )
         or 0.0
     )
@@ -129,14 +161,12 @@ def _to_build_stats(
     )
 
     life_val = float(stats_dict.get("Life", stats_dict.get("life", 0.0)) or 0.0)
-    life_unres = float(
-        stats_dict.get("LifeUnreserved", stats_dict.get("life_unreserved", life_val)) or life_val
-    )
+    raw_life_unres = stats_dict.get("LifeUnreserved", stats_dict.get("life_unreserved"))
+    life_unres = life_val if raw_life_unres is None else float(raw_life_unres)
     es_val = float(stats_dict.get("EnergyShield", stats_dict.get("energy_shield", 0.0)) or 0.0)
     mana_val = float(stats_dict.get("Mana", stats_dict.get("mana", 0.0)) or 0.0)
-    mana_unres = float(
-        stats_dict.get("ManaUnreserved", stats_dict.get("mana_unreserved", mana_val)) or mana_val
-    )
+    raw_mana_unres = stats_dict.get("ManaUnreserved", stats_dict.get("mana_unreserved"))
+    mana_unres = mana_val if raw_mana_unres is None else float(raw_mana_unres)
     mana_regen = float(
         stats_dict.get("ManaRegenRecovery", stats_dict.get("mana_regen", 0.0)) or 0.0
     )
@@ -204,6 +234,7 @@ def _to_build_stats(
         iir_pct = 0.0
 
     unresolved_eq = [str(x) for x in ((skills or {}).get("unresolvedEquipment") or [])]
+    unresolved_sk = [str(x) for x in ((skills or {}).get("unresolvedSkills") or [])]
     unplaced_chakra = [str(x) for x in ((skills or {}).get("unplacedChakraRunes") or [])]
     filled_chakra = int((skills or {}).get("filledChakraSlots") or 0)
     empty_chakra = int((skills or {}).get("emptyChakraSlots") or 0)
@@ -213,6 +244,12 @@ def _to_build_stats(
         import_warnings.append(
             f"Planner slots without full PoB item text ({', '.join(unresolved_eq)}) were left "
             "empty; passives, skills, and valid equipment are loaded."
+        )
+    if unresolved_sk:
+        sk_list = ", ".join(unresolved_sk)
+        import_warnings.append(
+            f"Unrecognized skill/support gem(s) skipped during import ({sk_list}); "
+            "verify gem names/tiers via 'poe2 wiki search'."
         )
     if unplaced_chakra:
         import_warnings.append(
@@ -232,6 +269,46 @@ def _to_build_stats(
             "reservation if you only use the item-granted version)."
         )
 
+    raw_unmodeled_1_0 = (
+        unmodeled_1_0_elements
+        if unmodeled_1_0_elements is not None
+        else (
+            stats_dict.get("unmodeled10Elements")
+            or stats_dict.get("unmodeled_1_0_elements")
+            or ()
+        )
+    )
+    unmodeled_1_0 = list(
+        dict.fromkeys(str(x).strip() for x in raw_unmodeled_1_0 if str(x).strip())
+    )
+    if unmodeled_1_0:
+        import_warnings.append(
+            "unmodeled_1_0_elements: Build contains PoE2 1.0.0 element(s) not yet natively modeled "
+            f"in upstream PoB2 data ({', '.join(unmodeled_1_0[:8])})."
+        )
+    raw_renamed_1_0 = (
+        renamed_gems_1_0
+        if renamed_gems_1_0 is not None
+        else (stats_dict.get("renamedGems10") or stats_dict.get("renamed_gems_1_0") or ())
+    )
+    renamed_1_0 = list(dict.fromkeys(str(x).strip() for x in raw_renamed_1_0 if str(x).strip()))
+    if renamed_1_0:
+        import_warnings.append(
+            "renamed_1_0_gems: Mapped 1.0 renamed gem(s) to upstream PoB2 legacy equivalents "
+            f"({', '.join(renamed_1_0[:8])})."
+        )
+    clamped_items = [
+        c for c in (quality_clamped_items or ()) if isinstance(c, Mapping)
+    ]
+    if clamped_items:
+        clamped_desc = ", ".join(
+            f"{c.get('slot', 'Item')} ({c.get('originalQuality')}%->{c.get('clampedQuality', 50)}%)"
+            for c in clamped_items[:6]
+        )
+        import_warnings.append(
+            f"quality_cap_50: 1.0 overlay clamped item quality > 50% down to 50% ({clamped_desc})."
+        )
+
     source_skill_group = skills.get("sourceSocketGroup") if isinstance(skills, Mapping) else None
     skill_group_confirmed = bool(skills and skills.get("skillGroupConfirmed"))
     resolved_main_skill = stats_dict.get("CalculatedSkillName") or main_skill
@@ -248,6 +325,8 @@ def _to_build_stats(
         )
 
     if isinstance(config, Mapping):
+        if warning := config.get("campaignRewardWarning"):
+            import_warnings.append(warning)
         cfg_input = config.get("input") if isinstance(config.get("input"), Mapping) else config
         enemy_boss = cfg_input.get("enemyIsBoss")
         custom_mods = str(config.get("customMods") or cfg_input.get("customMods") or "").strip()
@@ -297,6 +376,10 @@ def _to_build_stats(
 
     payload: dict[str, Any] = {
         **dict(stats_dict),
+        "fire_resist_overcap": _parse_resist_overcap(stats_dict, "Fire"),
+        "cold_resist_overcap": _parse_resist_overcap(stats_dict, "Cold"),
+        "lightning_resist_overcap": _parse_resist_overcap(stats_dict, "Lightning"),
+        "chaos_resist_overcap": _parse_resist_overcap(stats_dict, "Chaos"),
         "chaos_immune": chaos_immune,
         "movement_speed_mod": round(ms_mod, 4),
         "movement_speed_while_using_skill": round(ms_skill, 4),
@@ -332,7 +415,7 @@ def _to_build_stats(
         "spirit_total": int(round(float(stats_dict.get("Spirit", 0) or 0))),
         "spirit_reserved": int(round(float(stats_dict.get("SpiritReserved", 0) or 0))),
         "spirit_unreserved": int(round(float(stats_dict.get("SpiritUnreserved", 0) or 0))),
-        "block_chance": eff_block,
+        "block_chance": block,
         "effective_block_chance": eff_block,
         "block_chance_max": block_max,
         "deflection_chance": deflect_val,
@@ -350,6 +433,7 @@ def _to_build_stats(
         "notables": notables,
         "ascendancy_notables": ascendancy_notables,
         "unresolved_equipment_slots": unresolved_eq,
+        "unmodeled_1_0_elements": unmodeled_1_0,
         "import_warnings": import_warnings,
         "empty_slots_summary": empty_slots_summary,
     }

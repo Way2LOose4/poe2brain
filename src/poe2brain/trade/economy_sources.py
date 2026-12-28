@@ -5,10 +5,12 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urljoin
@@ -16,17 +18,20 @@ from urllib.parse import quote, urljoin
 import httpx
 
 from poe2brain.config import DEFAULT_LEAGUE, POE2_PATCH
+from poe2brain.knowledge.patch_deltas import item_renames
 from poe2brain.models.common import Poe2Model
 from poe2brain.models.trade import CurrencyQuote
+from poe2brain.snapshot_cache import SNAPSHOT_TTL_SECONDS, write_atomic
 
 if TYPE_CHECKING:
     from poe2brain.http import Poe2HttpClient
 
-DEFAULT_ECONOMY_TTL_SECONDS: float = 900.0
+DEFAULT_ECONOMY_TTL_SECONDS = SNAPSHOT_TTL_SECONDS
 MIN_TRUSTED_EXCHANGE_VOLUME_DIV: float = 0.08
 
 POENINJA_EXCHANGE_TYPES: tuple[str, ...] = (
     "Currency",
+    "Forgemarks",
     "Fragments",
     "Runes",
     "Idols",
@@ -79,6 +84,8 @@ POE2SCOUT_UNIQUE_CATEGORIES: tuple[str, ...] = (
 CRAFTING_CATEGORIES: frozenset[str] = frozenset(
     {
         "currency",
+        "forgemarks",
+        "expedition",
         "essences",
         "ritual",
         "abyss",
@@ -161,6 +168,7 @@ DIRECT_SLUG_ALIASES: dict[str, str] = {
     "exalt_greater": "greater-exalted-orb",
     "exalted_perfect": "perfect-exalted-orb",
     "exalt_perfect": "perfect-exalted-orb",
+    "d": "divine",
     "div": "divine",
     "divine-orb": "divine",
     "c": "chaos",
@@ -271,6 +279,11 @@ def _candidate_alias_slugs(query: str) -> list[str]:
     raw_lower = query.strip().lower()
     slug = normalize_market_slug(query)
     candidates: list[str] = []
+    for old, current in item_renames().items():
+        if slug == normalize_market_slug(old):
+            candidates.append(normalize_market_slug(current))
+        elif slug == normalize_market_slug(current):
+            candidates.extend([slug, normalize_market_slug(old)])
 
     for token in (raw_lower, slug, raw_lower.replace("-", "_")):
         mapped = DIRECT_SLUG_ALIASES.get(token)
@@ -313,6 +326,72 @@ def _candidate_alias_slugs(query: str) -> list[str]:
     if slug.startswith("orb-of-") and slug[7:] not in candidates:
         candidates.append(slug[7:])
 
+    # Patch 0.5 Precursor Tablet aliasing:
+    # Live poe.ninja PrecursorTablets use `<mech>-tablet-(magic|rare|normal)` while
+    # legacy/in-game names use `<mech> Precursor Tablet` (often unpriced in `waystones`).
+    _TABLET_MECHS = frozenset(
+        {"breach", "ritual", "delirium", "expedition", "overseer", "irradiated", "abyss", "temple"}
+    )
+    _TABLET_RARITIES = ("magic", "rare", "normal")
+    if "tablet" in parts:
+        rar_tok = next((p for p in parts if p in _TABLET_RARITIES), None)
+        mech_tok = next((p for p in parts if p in _TABLET_MECHS), None)
+        if mech_tok is not None:
+            if rar_tok is not None:
+                candidates.append(f"{mech_tok}-tablet-{rar_tok}")
+            for r in _TABLET_RARITIES:
+                candidates.append(f"{mech_tok}-tablet-{r}")
+            candidates.append(f"{mech_tok}-tablet")
+            candidates.append(f"{mech_tok}-precursor-tablet")
+        elif slug in ("precursor-tablet", "tablet"):
+            for r in _TABLET_RARITIES:
+                candidates.append(f"irradiated-tablet-{r}")
+
+    # Patch 0.5 bidirectional Distilled <-> Liquid Emotion aliasing
+    # (Distilled Paranoia <-> Liquid Paranoia, Distilled Isolation <-> Concentrated Liquid, etc.)
+    _EMOTION_TIERS: dict[str, tuple[str, ...]] = {
+        "ire": ("diluted-liquid-ire", "liquid-ire", "distilled-ire"),
+        "guilt": ("diluted-liquid-guilt", "liquid-guilt", "distilled-guilt"),
+        "greed": ("diluted-liquid-greed", "liquid-greed", "distilled-greed"),
+        "paranoia": ("liquid-paranoia", "distilled-paranoia"),
+        "envy": ("liquid-envy", "distilled-envy"),
+        "disgust": ("liquid-disgust", "distilled-disgust"),
+        "despair": ("liquid-despair", "distilled-despair"),
+        "fear": ("concentrated-liquid-fear", "liquid-fear", "distilled-fear"),
+        "suffering": ("concentrated-liquid-suffering", "liquid-suffering", "distilled-suffering"),
+        "isolation": ("concentrated-liquid-isolation", "liquid-isolation", "distilled-isolation"),
+        "melancholy": ("potent-liquid-melancholy", "liquid-melancholy", "distilled-melancholy"),
+        "ferocity": ("potent-liquid-ferocity", "liquid-ferocity", "distilled-ferocity"),
+        "contempt": ("potent-liquid-contempt", "liquid-contempt", "distilled-contempt"),
+    }
+    if parts and ("distilled" in parts or "liquid" in parts):
+        is_ancient = "ancient" in parts
+        emotion_tok = parts[-1]
+        if emotion_tok in _EMOTION_TIERS:
+            if is_ancient:
+                for base_slug in _EMOTION_TIERS[emotion_tok]:
+                    if not base_slug.startswith("distilled-"):
+                        candidates.append(f"ancient-{base_slug}")
+            else:
+                for base_slug in _EMOTION_TIERS[emotion_tok]:
+                    candidates.append(base_slug)
+        elif parts[0] == "distilled" and len(parts) >= 2:
+            rest_e = "-".join(parts[1:])
+            for pfx in ("liquid-", "diluted-liquid-", "concentrated-liquid-", "potent-liquid-"):
+                candidates.append(f"{pfx}{rest_e}")
+        elif "liquid" in parts:
+            liq_idx = parts.index("liquid")
+            if liq_idx + 1 < len(parts):
+                rest_e = "-".join(parts[liq_idx + 1 :])
+                for pfx in (
+                    "liquid-",
+                    "diluted-liquid-",
+                    "concentrated-liquid-",
+                    "potent-liquid-",
+                    "distilled-",
+                ):
+                    candidates.append(f"{pfx}{rest_e}")
+
     deduped: list[str] = []
     for c in candidates:
         if c and c not in deduped:
@@ -353,19 +432,19 @@ class ReferenceRates(Poe2Model):
     league: str = DEFAULT_LEAGUE
     base_currency: str = "exalted"
     exalted: float = 1.0
-    chaos_exalted: float
-    divine_exalted: float
-    chaos_per_divine: float
+    chaos_exalted: float | None = None
+    divine_exalted: float | None = None
+    chaos_per_divine: float | None = None
     ninja_divine_exalted: float | None = None
     ninja_chaos_per_divine: float | None = None
     rates_in_exalted: dict[str, float] = {}
 
     @property
-    def divine_in_exalted(self) -> float:
+    def divine_in_exalted(self) -> float | None:
         return self.divine_exalted
 
     @property
-    def chaos_in_exalted(self) -> float:
+    def chaos_in_exalted(self) -> float | None:
         return self.chaos_exalted
 
 
@@ -376,8 +455,8 @@ class UniqueMarketQuote(CurrencyQuote):
 
 
 class PriceHistoryPoint(Poe2Model):
-    timestamp: str | int
-    price_exalted: float
+    timestamp: str | int | None
+    price_exalted: float | None
     quantity: float | None = None
 
 
@@ -421,12 +500,15 @@ class _LeagueSnapshot:
     rates: ReferenceRates
     entries_by_id: dict[str, _MergedMarketEntry]
     alias_to_id: dict[str, str]
+    updated_at: str | None = None
+    daily_divine_change_pct: float | None = None
+    partial: bool = False
 
 
 def _positive_float(val: Any) -> float | None:
     if isinstance(val, (int, float)):
         fval = float(val)
-        if fval > 0:
+        if math.isfinite(fval) and fval > 0:
             return fval
     return None
 
@@ -437,6 +519,10 @@ def _normalize_category_filter(category: str | None) -> str | None:
     norm = category.strip().lower()
     if not norm:
         return None
+    if norm in ("forgemark", "bloodmark", "bloodmarks", "bloodvial", "bloodvials"):
+        return "forgemarks"
+    if norm in ("flux", "fluxes"):
+        return "expedition"
     if norm in ("omen", "omens"):
         return "ritual"
     if norm in ("essence",):
@@ -464,6 +550,31 @@ def _matches_category(entry_cat: str, cat_filter: str | None) -> bool:
     if cat_filter in ("ultimatum", "soulcores"):
         return entry_cat in ("ultimatum", "soulcores")
     return entry_cat == cat_filter
+
+
+def daily_divine_change(rows: Iterable[Mapping[str, Any]], as_of: float) -> float | None:
+    """Compare fresh Divine/Exalted observations in hourly buckets exactly 24h apart."""
+    points = {}
+    hour = int(as_of // 3600)
+    for row in rows:
+        price = _positive_float(row.get("price_exalted", row.get("Price")))
+        stamp = row.get("timestamp", row.get("Time"))
+        if price is None or stamp is None:
+            continue
+        if isinstance(stamp, str):
+            try:
+                dt = datetime.fromisoformat(stamp)
+            except ValueError:
+                continue
+            stamp = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+        bucket = int(stamp // 3600)
+        if bucket <= hour:
+            points[bucket] = price
+    latest = max(points, default=None)
+    if latest is None or latest < hour - 1 or latest - 24 not in points:
+        return None
+    previous = points[latest - 24]
+    return round(100 * (points[latest] - previous) / previous, 2)
 
 
 def _compute_7d_change_from_logs(logs: Any) -> float | None:
@@ -650,8 +761,8 @@ def parse_scout_uniques_by_category(
                 category=str(row.get("CategoryApiId") or category).lower(),
                 league=league,
                 exalted=price_ex,
-                chaos=(price_ex / rates.chaos_exalted) if rates.chaos_exalted > 0 else None,
-                divine=(price_ex / rates.divine_exalted) if rates.divine_exalted > 0 else None,
+                chaos=(price_ex / rates.chaos_exalted) if rates.chaos_exalted else None,
+                divine=(price_ex / rates.divine_exalted) if rates.divine_exalted else None,
                 volume_primary=None,
                 change_7d_pct=chg_7d,
                 source="poe2scout",
@@ -668,12 +779,10 @@ def parse_scout_item_history(raw: Any) -> list[PriceHistoryPoint]:
     points: list[PriceHistoryPoint] = []
     for entry in rows:
         price = _positive_float(entry.get("Price"))
-        if price is None:
-            continue
         qty = entry.get("Quantity")
         points.append(
             PriceHistoryPoint(
-                timestamp=str(entry.get("Time", "")),
+                timestamp=entry.get("Time"),
                 price_exalted=price,
                 quantity=float(qty) if isinstance(qty, (int, float)) else None,
             )
@@ -730,14 +839,14 @@ def fetch_remote_market_snapshot(
                 if isinstance(parsed, dict) and isinstance(parsed.get("slices"), list):
                     manifest = parsed
                     try:
-                        manifest_cache.write_text(
-                            json.dumps({"_fetched_at": now, "manifest": manifest}),
-                            encoding="utf-8",
+                        write_atomic(
+                            manifest_cache,
+                            json.dumps({"_fetched_at": now, "manifest": manifest}).encode(),
                         )
                     except OSError:
                         pass
                     break
-            except Exception:
+            except (httpx.HTTPError, OSError, ValueError):
                 continue
 
     if manifest is None:
@@ -746,10 +855,7 @@ def fetch_remote_market_snapshot(
     target_low = league.strip().lower()
     slice_info: Mapping[str, Any] | None = None
     for sl in manifest.get("slices") or []:
-        if (
-            isinstance(sl, Mapping)
-            and str(sl.get("league") or "").strip().lower() == target_low
-        ):
+        if isinstance(sl, Mapping) and str(sl.get("league") or "").strip().lower() == target_low:
             slice_info = sl
             break
     if slice_info is None:
@@ -791,11 +897,19 @@ def fetch_remote_market_snapshot(
                     continue
                 raw_gz = body
                 try:
-                    slice_cache.write_bytes(body)
+                    write_atomic(slice_cache, body)
+                    current = {
+                        f"slice_{str(sl.get('sha256') or '').lower()[:24]}.json.gz"
+                        for sl in manifest.get("slices") or []
+                        if isinstance(sl, Mapping)
+                    }
+                    for old_slice in cache_root.glob("slice_*.json.gz"):
+                        if old_slice.name not in current and old_slice != slice_cache:
+                            old_slice.unlink(missing_ok=True)
                 except OSError:
                     pass
                 break
-            except Exception:
+            except (httpx.HTTPError, OSError, ValueError):
                 continue
 
     if raw_gz is None:
@@ -812,7 +926,7 @@ def fetch_remote_market_snapshot(
         if not isinstance(payload, Mapping):
             return None
         return loader(payload, fetched_at=now)
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError):
         return None
 
 
@@ -821,6 +935,7 @@ def fetch_live_source_payloads(
     league: str,
     http_client: Poe2HttpClient,
     cached_get_fn: Callable[..., Any],
+    on_scout_items_cache_hit: Callable[[float], None],
     scout_url_fn: Callable[[str], str],
     get_exchange_overview_fn: Callable[..., dict[str, Any]],
     get_item_overview_fn: Callable[..., dict[str, Any]],
@@ -852,6 +967,7 @@ def fetch_live_source_payloads(
         raw_items = cached_get_fn(
             scout_url_fn(f"/poe2/Leagues/{enc_league}/Items"),
             force_refresh=force_refresh,
+            on_cache_hit=on_scout_items_cache_hit,
         )
         if isinstance(raw_items, list):
             scout_items = raw_items
@@ -864,9 +980,7 @@ def fetch_live_source_payloads(
 
     def _load_ninja(extype: str) -> tuple[str, dict[str, Any] | None, Exception | None]:
         try:
-            payload = get_exchange_overview_fn(
-                extype, league=league, force_refresh=force_refresh
-            )
+            payload = get_exchange_overview_fn(extype, league=league, force_refresh=force_refresh)
             return extype, payload, None
         except (httpx.HTTPError, OSError) as exc:
             return extype, None, exc
@@ -983,11 +1097,24 @@ def _pick_exalted_price(
     return None, "poe2scout"
 
 
+# Thin-volume dust floors in Divine (~25/15 Ex at a 420 Ex Divine) so they track the economy.
+_BOSS_OMEN_IDS = frozenset(
+    {"omen-of-the-liege", "omen-of-the-blackblooded", "omen-of-the-sovereign"}
+)
+
+
+def _thin_quote_floor_div(cid: str) -> float | None:
+    if cid in _BOSS_OMEN_IDS or cid.endswith("-alloy"):
+        return 0.06
+    if cid.startswith("perfect-essence-of-"):
+        return 0.035
+    return None
+
+
 def sanitize_crafting_quotes(
     quotes: Mapping[str, CurrencyQuote | None],
     *,
     rates: ReferenceRates | None = None,
-    reference_prices: Mapping[str, float] | None = None,
     scout_fallbacks: Mapping[str, float] | None = None,
     anomalies: list[str] | None = None,
     include_required_slugs: bool = True,
@@ -998,18 +1125,11 @@ def sanitize_crafting_quotes(
     - `exalted` is always `1.0`.
     - Unpriced (`<= 0`) or unavailable/removed crafting orbs are NEVER returned as `0`;
       they are explicitly mapped to `None`.
-    - Thin-volume (`< 0.08 Div`) dust lowballs and RMT spikes are floored/capped (against
-      `reference_prices` when supplied and category floors for Boss Omens, Alloys, and Perfect
-      Essences), illiquid lesser/normal essences & runes are capped below their greater tier,
+    - Thin-volume (`< 0.08 Div`) dust lowballs are floored for Boss Omens, Alloys, and Perfect
+      Essences, illiquid lesser/normal essences & runes are capped below their greater tier,
       and Basic <= Greater <= Perfect orb monotonicity is enforced.
     """
     bulk: dict[str, CurrencyQuote | None] = {}
-    ref_lookup: dict[str, float] = {}
-    if reference_prices:
-        for rk, rv in reference_prices.items():
-            if rv is not None and float(rv) > 0:
-                ref_lookup[rk] = float(rv)
-                ref_lookup[normalize_market_slug(rk)] = float(rv)
 
     def _record(msg: str) -> None:
         if anomalies is not None:
@@ -1054,46 +1174,15 @@ def sanitize_crafting_quotes(
                 val = _reprice(val, 1.0)
             vol = val.volume_primary
             is_thin = vol is None or vol < MIN_TRUSTED_EXCHANGE_VOLUME_DIV
-            ref_ex = ref_lookup.get(val.name) or ref_lookup.get(cid)
-            if is_thin:
-                if ref_ex is not None and val.exalted < 0.25 * ref_ex:
+            floor_div = _thin_quote_floor_div(cid) if is_thin else None
+            if floor_div is not None and rates is not None and rates.divine_exalted:
+                floor_ex = round(floor_div * rates.divine_exalted, 2)
+                if val.exalted < floor_ex:
                     _record(
-                        f"Floored illiquid lowball {val.name}: {val.exalted:.2f} Ex "
-                        f"(vol={vol} Div) -> {ref_ex:.2f} Ex"
+                        f"Floored illiquid {val.name}: {val.exalted:.2f} Ex "
+                        f"(vol={vol} Div) -> {floor_ex:.2f} Ex ({floor_div} Div)"
                     )
-                    val = _reprice(val, ref_ex)
-                elif (
-                    cid
-                    in (
-                        "omen-of-the-liege",
-                        "omen-of-the-blackblooded",
-                        "omen-of-the-sovereign",
-                    )
-                    and val.exalted < 25.0
-                ):
-                    _record(
-                        f"Floored illiquid boss omen {val.name}: {val.exalted:.2f} Ex "
-                        f"(vol={vol} Div) -> 25.00 Ex"
-                    )
-                    val = _reprice(val, 25.0)
-                elif cid.endswith("-alloy") and val.exalted < 25.0:
-                    _record(
-                        f"Floored illiquid alloy {val.name}: {val.exalted:.2f} Ex "
-                        f"(vol={vol} Div) -> 25.00 Ex"
-                    )
-                    val = _reprice(val, 25.0)
-                elif cid.startswith("perfect-essence-of-") and val.exalted < 15.0:
-                    _record(
-                        f"Floored illiquid perfect essence {val.name}: {val.exalted:.2f} Ex "
-                        f"(vol={vol} Div) -> 15.00 Ex"
-                    )
-                    val = _reprice(val, 15.0)
-                elif ref_ex is not None and val.exalted > 8.0 * ref_ex and ref_ex <= 10.0:
-                    _record(
-                        f"Capped illiquid spike {val.name}: {val.exalted:.2f} Ex "
-                        f"(vol={vol} Div) -> {ref_ex:.2f} Ex"
-                    )
-                    val = _reprice(val, ref_ex)
+                    val = _reprice(val, floor_ex)
 
             # Cap illiquid lesser/normal essences & runes that exceed their greater counterpart
             if vol is None or vol < 0.25:
@@ -1155,11 +1244,8 @@ def sanitize_crafting_quotes(
             if mid_vol is None or mid_vol < 0.5:
                 scout_mid = scout_fallbacks.get(mid_s) if scout_fallbacks else None
                 upper_bound = q_high.exalted if q_high else q_low.exalted * 25.0
-                ref_mid = ref_lookup.get(q_mid.name) or ref_lookup.get(mid_s)
                 if scout_mid is not None and q_low.exalted <= scout_mid <= upper_bound:
                     fixed_mid = scout_mid
-                elif ref_mid is not None and q_low.exalted <= ref_mid <= upper_bound:
-                    fixed_mid = ref_mid
                 else:
                     fixed_mid = q_low.exalted * 1.25
                 _record(
@@ -1172,12 +1258,7 @@ def sanitize_crafting_quotes(
         if q_mid is not None and q_high is not None and q_high.exalted < q_mid.exalted:
             high_vol = q_high.volume_primary
             if high_vol is None or high_vol < 0.5:
-                ref_high = ref_lookup.get(q_high.name) or ref_lookup.get(high_s)
-                fixed_high = (
-                    max(q_mid.exalted * 1.5, ref_high)
-                    if ref_high is not None
-                    else q_mid.exalted * 1.5
-                )
+                fixed_high = q_mid.exalted * 1.5
                 _record(
                     f"Monotonicity fix {q_high.name}: {q_high.exalted:.2f} Ex < {q_mid.name} "
                     f"({q_mid.exalted:.2f} Ex, vol={high_vol}) -> {fixed_high:.2f} Ex"
@@ -1190,9 +1271,7 @@ def sanitize_crafting_quotes(
         for required_slug in REQUIRED_CRAFTING_SLUGS:
             if required_slug not in bulk:
                 q_req = by_id.get(required_slug)
-                bulk[required_slug] = (
-                    q_req if (q_req is not None and q_req.exalted > 0) else None
-                )
+                bulk[required_slug] = q_req if (q_req is not None and q_req.exalted > 0) else None
 
     # Register clean crafting lever / full-name aliases without clobbering priced entries
     for alias_key, target_slug in DIRECT_SLUG_ALIASES.items():
@@ -1209,7 +1288,6 @@ def sanitize_crafting_quotes(
 def sanitize_bulk_crafting_prices(
     snap: _LeagueSnapshot,
     *,
-    reference_prices: Mapping[str, float] | None = None,
     anomalies: list[str] | None = None,
 ) -> dict[str, CurrencyQuote | None]:
     """Return `{currency_slug: CurrencyQuote | None}` for the crafting engine."""
@@ -1236,7 +1314,6 @@ def sanitize_bulk_crafting_prices(
     return sanitize_crafting_quotes(
         raw_quotes,
         rates=snap.rates,
-        reference_prices=reference_prices,
         scout_fallbacks=scout_fallbacks,
         anomalies=anomalies,
         include_required_slugs=True,
@@ -1251,6 +1328,7 @@ def _build_league_snapshot(
     scout_items: Sequence[Mapping[str, Any]],
     ninja_payloads: Mapping[str, Mapping[str, Any]],
     ninja_item_payloads: Mapping[str, Mapping[str, Any]] | None = None,
+    scout_items_at: float | None = None,
 ) -> _LeagueSnapshot:
     ref_map: dict[str, float] = {"exalted": 1.0}
     for r in scout_refs:
@@ -1276,17 +1354,13 @@ def _build_league_snapshot(
     quoted_chaos = ref_map.get("chaos")
     if quoted_chaos is None and ninja_div_ex and ninja_chaos_per_div:
         quoted_chaos = ninja_div_ex / ninja_chaos_per_div
-    divine_ex = quoted_divine or 450.0
-    chaos_ex = quoted_chaos or max(1.0, divine_ex / 12.5)
-    chaos_per_div = divine_ex / chaos_ex if chaos_ex > 0 else 12.5
 
     rates = ReferenceRates(
         league=league,
         base_currency="exalted",
         exalted=1.0,
-        chaos_exalted=chaos_ex,
-        divine_exalted=divine_ex,
-        chaos_per_divine=chaos_per_div,
+        chaos_exalted=quoted_chaos,
+        divine_exalted=quoted_divine,
         ninja_divine_exalted=ninja_div_ex,
         ninja_chaos_per_divine=ninja_chaos_per_div,
         rates_in_exalted=dict(ref_map),
@@ -1305,6 +1379,7 @@ def _build_league_snapshot(
         if raw_low and raw_low not in alias_to_id:
             alias_to_id[raw_low] = target_id
 
+    daily_change = None
     for row in scout_items:
         api_id_raw = row.get("ApiId")
         category = str(row.get("CategoryApiId") or "currency").strip().lower()
@@ -1347,6 +1422,11 @@ def _build_league_snapshot(
 
         if cid == "exalted":
             raw_price = 1.0
+        elif cid == "divine":
+            # Unrelated stale feeds must not shift the Scout history window.
+            daily_change = daily_divine_change(
+                row.get("PriceLogs") or (), fetched_at if scout_items_at is None else scout_items_at
+            )
 
         entries_by_id[cid] = _MergedMarketEntry(
             id=cid,
@@ -1507,19 +1587,22 @@ def _build_league_snapshot(
                 chg_7d = float(spark["totalChange"])
 
             base_slug = normalize_market_slug(display_name)
-            if itype == "PrecursorTablets" and variant:
-                target_id = normalize_market_slug(f"{display_name}-{variant}")
-            else:
-                target_id = alias_to_id.get(base_slug) or base_slug
-            if not target_id:
-                continue
-
+            identity = normalize_market_slug(f"{display_name} {base_type or ''}")
+            target_id = alias_to_id.get(identity) or alias_to_id.get(base_slug) or base_slug
+            current = entries_by_id.get(target_id)
+            if current and current.base_type and base_type and current.base_type != base_type:
+                target_id = identity
+            # A previous variant may own the short alias. Derive IDs from the actual
+            # name and base, never that alias (e.g. tablet-magic-rare).
+            suffix = " ".join(filter(None, (variant, "Corrupted" if is_corrupted else None)))
+            if suffix:
+                if is_corrupted and not variant and current and current.change_7d_pct is None:
+                    current.change_7d_pct = chg_7d
+                target_id = normalize_market_slug(
+                    f"{base_slug if itype == 'PrecursorTablets' else identity} {suffix}"
+                )
+            disp_full = f"{display_name} ({suffix})" if suffix else display_name
             existing = entries_by_id.get(target_id)
-            disp_full = (
-                f"{display_name} ({variant})"
-                if (itype == "PrecursorTablets" and variant)
-                else display_name
-            )
             if existing is None:
                 entries_by_id[target_id] = _MergedMarketEntry(
                     id=target_id,
@@ -1547,11 +1630,16 @@ def _build_league_snapshot(
                     existing.ninja_exalted = ninja_ex
 
             _register_alias(target_id, target_id)
-            if not is_corrupted:
+            _register_alias(disp_full, target_id)
+            if not is_corrupted and (not variant or itype == "PrecursorTablets"):
                 _register_alias(display_name, target_id)
                 if base_type:
                     _register_alias(f"{display_name} {base_type}", target_id)
-            if details_id and details_id not in entries_by_id:
+            if (
+                details_id
+                and details_id not in entries_by_id
+                and (not suffix or details_id not in (base_slug, identity))
+            ):
                 _register_alias(details_id, target_id)
 
     if "divine" in entries_by_id:
@@ -1574,7 +1662,7 @@ def _build_league_snapshot(
         if resolved_chaos is not None and resolved_chaos > 0:
             rates.chaos_exalted = resolved_chaos
             rates.rates_in_exalted["chaos"] = resolved_chaos
-    if rates.chaos_exalted > 0:
+    if rates.divine_exalted and rates.chaos_exalted:
         rates.chaos_per_divine = rates.divine_exalted / rates.chaos_exalted
 
     for cid, entry in entries_by_id.items():
@@ -1613,7 +1701,20 @@ def _build_league_snapshot(
         rates=rates,
         entries_by_id=entries_by_id,
         alias_to_id=alias_to_id,
+        updated_at=datetime.fromtimestamp(fetched_at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        daily_divine_change_pct=daily_change,
     )
+
+
+def crafting_prices_ex(
+    snap: _LeagueSnapshot, *, anomalies: list[str] | None = None
+) -> dict[str, float]:
+    """Sanitized `{name and slug: exalted}` crafting prices (unpriced items omitted)."""
+    out: dict[str, float] = {}
+    for slug, q in sanitize_bulk_crafting_prices(snap, anomalies=anomalies).items():
+        if q is not None and q.exalted > 0:
+            out[slug] = out[q.name] = round(float(q.exalted), 6)
+    return dict(sorted(out.items()))
 
 
 def export_snapshot_dict(
@@ -1647,6 +1748,9 @@ def export_snapshot_dict(
         "league": snap.rates.league,
         "updated_at": updated_at,
         "rates": snap.rates.model_dump(mode="json"),
+        "daily_divine_change_pct": snap.daily_divine_change_pct,
+        "daily_drift_available": snap.daily_divine_change_pct is not None,
+        "crafting_prices_ex": crafting_prices_ex(snap),
         "entries": entries_out,
         "aliases": dict(sorted(snap.alias_to_id.items())),
     }
@@ -1696,4 +1800,117 @@ def load_snapshot_from_dict(
         rates=rates,
         entries_by_id=entries_by_id,
         alias_to_id=alias_to_id,
+        updated_at=str(payload["updated_at"]) if payload.get("updated_at") else None,
+        daily_divine_change_pct=_snapshot_drift(payload),
     )
+
+
+def _snapshot_drift(payload: Mapping[str, Any]) -> float | None:
+    drift = payload.get("daily_divine_change_pct", payload.get("divine_exalted_drift_24h_pct"))
+    return drift if isinstance(drift, (float, int)) and math.isfinite(drift) else None
+
+
+@dataclass(frozen=True)
+class InflationGuard:
+    active: bool
+    daily_drift_available: bool
+
+
+def inflation_guard(
+    scout: float | None, ninja: float | None, drift: float | None
+) -> InflationGuard:
+    """Flag a daily Divine move of 10% or a 5% disagreement between indexes."""
+    active = (drift is not None and abs(drift) >= 10) or (
+        scout is not None and ninja is not None and abs(scout - ninja) >= 0.05 * min(scout, ninja)
+    )
+    return InflationGuard(active, daily_drift_available=drift is not None)
+
+
+def market_inflation_guard(
+    rates: Mapping[str, Any], entries: Iterable[Mapping[str, Any]], drift: float | None
+) -> InflationGuard:
+    """Compare both reference currencies in Ex, preferring direct source quotes."""
+    divine = _positive_float(rates.get("ninja_divine_exalted"))
+    ratio = _positive_float(rates.get("ninja_chaos_per_divine"))
+    indexes = {
+        "divine": (_positive_float(rates.get("divine_exalted")), divine),
+        "chaos": (
+            _positive_float(rates.get("chaos_exalted")),
+            divine / ratio if divine and ratio else None,
+        ),
+    }
+    for row in entries:
+        key = {"Divine Orb": "divine", "Chaos Orb": "chaos"}.get(row.get("name"), row.get("id"))
+        if key in indexes:
+            scout, ninja = indexes[key]
+            indexes[key] = (
+                _positive_float(row.get("scout_exalted")) or scout,
+                _positive_float(row.get("ninja_exalted")) or ninja,
+            )
+    return InflationGuard(
+        any(inflation_guard(*pair, drift).active for pair in indexes.values()), drift is not None
+    )
+
+
+def snapshot_guard(snap: _LeagueSnapshot, drift: float | None) -> InflationGuard:
+    return market_inflation_guard(
+        snap.rates.model_dump(),
+        (
+            {
+                "id": entry.id,
+                "scout_exalted": entry.scout_exalted,
+                "ninja_exalted": entry.ninja_exalted,
+            }
+            for key in ("divine", "chaos")
+            if (entry := snap.entries_by_id.get(key))
+        ),
+        drift,
+    )
+
+
+@dataclass(frozen=True)
+class MarketPrices:
+    currency: dict[str, float]
+    uniques: list[tuple[str, str, float | None]]
+    inflation_guard: bool
+    daily_drift_available: bool
+    daily_divine_change_pct: float | None
+
+
+def market_prices(payload: Mapping[str, Any]) -> MarketPrices:
+    """Use publisher-sanitized crafting quotes and preserve unpriced unique identities."""
+    rates = payload.get("rates") or {}
+    currency = {}
+    uniques = []
+    renames = item_renames()
+    sanitized = payload.get("crafting_prices_ex") or {}
+    for row in payload.get("entries") or ():
+        name = row.get("name")
+        if not name:
+            continue
+        category = row.get("category")
+        ex = _positive_float((row.get("quote") or {}).get("exalted"))
+        if category in POE2SCOUT_UNIQUE_CATEGORIES or category == "unique":
+            base = row.get("base_type") or ""
+            uniques.append((name, renames.get(base.lower(), base), ex))
+            continue
+        if category in {"precursortablets", "uncutgems", "lineagesupportgems", "waystones"}:
+            continue
+        if sanitized and category in CRAFTING_CATEGORIES:
+            ex = _positive_float(sanitized.get(name, sanitized.get(row.get("id"), ex)))
+        if ex:
+            key = renames.get(name.lower(), name)
+            currency[key] = max(ex, currency.get(key, ex))
+    canonical = {}
+    for key, raw in sanitized.items():
+        if ex := _positive_float(raw):
+            name = renames.get(key.lower(), key)
+            canonical[name] = max(ex, canonical.get(name, ex))
+    currency.update(canonical)
+    for name, key in (("Divine Orb", "divine_exalted"), ("Chaos Orb", "chaos_exalted")):
+        if ex := _positive_float(rates.get(key)):
+            currency[name] = ex
+    currency["Exalted Orb"] = 1.0
+    drift = _snapshot_drift(payload)
+    guard = market_inflation_guard(rates, payload.get("entries") or (), drift)
+    return MarketPrices(currency, uniques, guard.active, guard.daily_drift_available, drift)

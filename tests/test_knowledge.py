@@ -31,14 +31,15 @@ def service() -> KnowledgeService:
 def test_gamedata_db_readonly_and_health(service: KnowledgeService) -> None:
     health = service.health_check()
     assert health.is_healthy is True
-    assert health.patch == POE2_PATCH == "0.5.5"
-    assert health.client_version == "4.5.4.3"
+    assert health.patch == POE2_PATCH
+    assert health.patch != "unknown"
+    assert health.client_version == "1.0.0.5"
     for table in GAMEDATA_TABLES:
         assert health.table_counts[table] > 0
 
     assert health.table_counts["mechanics_facts"] >= 49
     assert health.table_counts["keywords"] >= 700
-    assert health.table_counts["gems"] >= 1700
+    assert health.table_counts["gems"] >= 1300
     assert health.table_counts["uniques"] >= 400
     assert health.table_counts["base_items"] >= 4000
     assert health.table_counts["augments"] >= 300
@@ -59,7 +60,7 @@ def test_gamedata_db_auto_sync_when_missing(tmp_path: Path) -> None:
         "args = p.parse_args()\n"
         "conn = sqlite3.connect(args.out)\n"
         "conn.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')\n"
-        "conn.execute(\"INSERT INTO meta VALUES ('patch', '0.5.5')\")\n"
+        "conn.execute(\"INSERT INTO meta VALUES ('patch', '1.0.0')\")\n"
         "conn.commit()\n"
         "conn.close()\n",
         encoding="utf-8",
@@ -67,7 +68,7 @@ def test_gamedata_db_auto_sync_when_missing(tmp_path: Path) -> None:
 
     with GamedataDB(target_db, auto_sync=True, sync_script=fake_sync) as db:
         assert target_db.is_file()
-        assert db.get_meta()["patch"] == "0.5.5"
+        assert db.get_meta()["patch"] == "1.0.0"
 
     missing_db = tmp_path / "missing.sqlite"
     with pytest.raises(FileNotFoundError):
@@ -171,8 +172,55 @@ def test_anti_hallucination_mechanics_explanations(service: KnowledgeService) ->
     assert lever_hits[0].metadata["is_active_drop_in_patch"] is False
     assert "REMOVED" in lever_hits[0].summary
 
+    vertebrae = service.search("Preserved Vertebrae", category="crafting_lever")[0]
+    assert vertebrae.metadata["is_active_drop_in_patch"] is False
+    assert "[REMOVED/LEGACY]" in vertebrae.summary
+
     ci = service.explain_mechanic("CI")
     assert any(f.slug == "keystone_chaos_inoculation" for f in ci.facts)
+
+
+def test_gem_lookup_reuses_live_name_and_alias_index(
+    service: KnowledgeService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from poe2brain.knowledge.inspectors import _gem_index
+
+    _gem_index.cache_clear()
+    queries = []
+    original = GamedataDB.query_all
+
+    def trace(db: GamedataDB, sql: str, *args: object) -> list[sqlite3.Row]:
+        if "from gems" in sql.lower():
+            queries.append(sql)
+        return original(db, sql, *args)
+
+    monkeypatch.setattr(GamedataDB, "query_all", trace)
+    spark = service.inspect_gem("Spark", levels=[1])
+    with GamedataDB(service.db.db_path) as db:
+        from poe2brain.knowledge.inspectors import inspect_gem
+
+        alias = inspect_gem(db, "sPaRkPlayer", levels=[20])
+        assert alias.id == spark.id
+        assert alias.recommended_supports == spark.recommended_supports
+        assert [s.gem_level for s in alias.level_scaling] == [20]
+        assert inspect_gem(db, "Pierce Support").name == "Pierce I"
+        assert inspect_gem(db, "Martial Tempo").name == "Rapid Attacks I"
+    assert len(queries) == 1
+
+
+def test_patch_only_unique_separates_patch_notes_from_item_mods(service: KnowledgeService) -> None:
+    unique = service.inspect_unique("Blue Tongue")
+    assert unique.patch_1_0_delta is not None and unique.patch_1_0_delta.summary
+    assert unique.explicits == unique.implicits == []
+    assert unique.base_type is unique.item_class is unique.slot_category is None
+    assert unique.drop_source is unique.req_level is unique.is_chanceable is None
+    assert unique.has_variants is unique.is_live_poe2 is None
+    renamed = service.inspect_unique("Pledge of Absolution")
+    assert renamed.patch_1_0_delta is not None
+    assert renamed.base_type == "Burnished Gauntlets"
+    assert any("Decimating Strike" in mod for mod in renamed.explicits)
+    assert renamed.patch_1_0_delta.renamed_from == "Aerisvane's Wings"
+    assert "Decimating Strike" in renamed.patch_1_0_delta.summary
 
 
 def test_inspect_gem_kinds_tiers_and_lineage(service: KnowledgeService) -> None:
@@ -209,6 +257,37 @@ def test_inspect_gem_kinds_tiers_and_lineage(service: KnowledgeService) -> None:
     assert rakiata.max_copies_per_char == 1
     assert "lineage" in rakiata.tags
 
+    # Drop-disabled / removed / legacy Tier-0 support gems must never be marked live.
+    for retired in (
+        "Ferocity",
+        "Bloodlust",
+        "Commandment",
+        "Overextend",
+        "Ruthless",
+        "Infernal Legion III",
+        "Shock Conduction II",
+        "Murderous Intent",
+        "Lasting Ground",
+        "Undermine",
+        "Relentless Rage",
+        "Flame Pillar",
+    ):
+        rows = service.db.query_all(
+            "SELECT is_live_poe2, gem_kind FROM gems WHERE name = ?", (retired,)
+        )
+        assert rows and all(int(r["is_live_poe2"]) == 0 for r in rows), (
+            f"{retired} must be non-live"
+        )
+        assert all(str(r["gem_kind"]) != "lineage_support" for r in rows)
+
+    # Live Kalguuran white supports & Lineage supports remain live and properly classified.
+    concussive = service.inspect_gem("Concussive Spells")
+    assert concussive.gem_kind == "support"
+    bhatair = service.inspect_gem("Bhatair's Vengeance")
+    assert bhatair.gem_kind == "lineage_support"
+    zarokh = service.inspect_gem("Zarokh's Revolt")
+    assert zarokh.gem_kind == "lineage_support"
+
 
 def test_inspect_base_item_live_poe1_trap_and_expert_prefix(service: KnowledgeService) -> None:
     wand_82 = service.inspect_base_item("Dueling Wand", ilvl=82)
@@ -216,11 +295,12 @@ def test_inspect_base_item_live_poe1_trap_and_expert_prefix(service: KnowledgeSe
     assert wand_82.found is True
     assert wand_82.is_live_poe2 is True
     assert wand_82.poe2db_slug == "Wands"
-    assert any("+5 to Level" in m.stat_text for m in wand_82.top_suffixes)
+    # PoE2 1.0 moved Wand +Level of Spell Skills from Suffix to Prefix (capped at +4, req ilvl 75)
+    assert any("+4 to Level" in m.stat_text for m in wand_82.top_prefixes)
     assert all(m.display_tier == 1 and m.required_level <= 82 for m in wand_82.top_prefixes)
 
-    wand_75 = service.inspect_base_item("Dueling Wand", ilvl=75)
-    assert not any("+5 to Level" in m.stat_text for m in wand_75.top_suffixes)
+    wand_60 = service.inspect_base_item("Dueling Wand", ilvl=60)
+    assert not any("+4 to Level" in m.stat_text for m in wand_60.top_prefixes)
 
     regalia = service.inspect_base_item("Vaal Regalia")
     assert regalia.found is False
@@ -303,7 +383,7 @@ def test_inspect_unique_and_augment_and_runeforge(service: KnowledgeService) -> 
     splinters = service.inspect_augment("Ancient Rune of Splinters", limit=3)
     assert splinters and splinters[0].name == "Ancient Rune of Splinters"
     assert splinters[0].is_ancient_augment is False
-    assert splinters[0].limit_id is None
+    assert splinters[0].limit_id != "AncientAugment"
 
     glory = service.explain_mechanic("荣耀")
     assert any(f.slug == "glory_mechanic_and_pob2_limits" for f in glory.facts)
@@ -358,3 +438,159 @@ def test_search_classes_and_ascendancies_via_knowledge_service(service: Knowledg
         "Chronomancer",
         "Disciple of Varashta",
     }
+
+
+def test_knowledge_service_delegates_match_submodules_directly() -> None:
+    from poe2brain.knowledge import inspectors, mechanics, service
+
+    ks = service.KnowledgeService()
+    assert ks.explain_mechanic("chaos inoculation") == mechanics.explain_mechanic(
+        ks.db, "chaos inoculation"
+    )
+    assert ks.inspect_gem("Spark") == inspectors.inspect_gem(ks.db, "Spark")
+    assert ks.inspect_base_item("Vaal Regalia") == inspectors.inspect_base_item(
+        ks.db, "Vaal Regalia"
+    )
+    assert ks.inspect_unique("Headhunter") == inspectors.inspect_unique(ks.db, "Headhunter")
+    assert ks.inspect_augment("Iron Rune", limit=3) == inspectors.inspect_augment(
+        ks.db, "Iron Rune", limit=3
+    )
+    assert ks.search_runeforge("remnant", limit=3) == inspectors.search_runeforge(
+        ks.db, "remnant", limit=3
+    )
+
+
+def test_knowledge_1_0_catalog_relic_tablet_and_day0_alignment() -> None:
+    from poe2brain.knowledge import day0, meta_catalog, relic
+    from poe2brain.knowledge.tablet import blueprints as tablet_bp
+    from poe2brain.knowledge.tablet import data as tablet_data
+
+    # All 27 ascendancies cataloged (10 native 1.0.0 classes); Duelist/Shadow are NOT trap classes
+    assert len(meta_catalog._ASCENDANCY_PROFILES) == 27
+    for asc in ("The Knight", "The Master at Arms", "The Assassin", "The Infiltrator"):
+        assert asc in meta_catalog._ASCENDANCY_PROFILES
+    for native_1_0 in (
+        "duelist",
+        "shadow",
+        "assassin",
+        "theassassin",
+        "infiltrator",
+        "theinfiltrator",
+        "knight",
+        "theknight",
+        "masteratarms",
+        "themasteratarms",
+    ):
+        assert native_1_0 not in meta_catalog.POE1_OR_UNRELEASED_TRAP_CLASSES
+    for poe1_trap in ("trickster", "saboteur", "slayer", "gladiator", "champion", "scion"):
+        assert poe1_trap in meta_catalog.POE1_OR_UNRELEASED_TRAP_CLASSES
+    chayula = meta_catalog._ASCENDANCY_PROFILES["Acolyte of Chayula"]
+    assert "volatility/inner turmoil removed" in str(chayula["summary"]).lower()
+    assert "volatility" not in " ".join(chayula["archetypes"]).lower()
+
+    # Relic planner & inspector surface Sekhemas 1.0 Ward (Runic Ward) -> Honour loss rule (A3)
+    relic_plan = relic.plan_relics()
+    plan_notes = " ".join(relic_plan.sekhema_notes)
+    assert "Ward (Runic Ward" in plan_notes and "Honour loss" in plan_notes
+    assert "5,000 Elemental Barrier" in plan_notes
+    assert "including Witch Hunter Sorcery Ward" not in plan_notes
+
+    urn_insp = relic.inspect_relic("Urn Relic")
+    urn_notes = " ".join(urn_insp.notes)
+    assert "Ward (Runic Ward)" in urn_notes and "Honour loss" in urn_notes
+    assert "5,000 Elemental Barrier" in urn_notes
+    assert "Ward (Sorcery Ward / Runic Ward)" not in urn_notes
+
+    # Tablet blueprints use Forgemaster's Bench (never Reforging Bench)
+    bp_text = str(tablet_bp._GOAL_BLUEPRINTS) + str(tablet_data.TABLET_REGEX_PRESET_SPECS)
+    assert "Forgemaster's Bench" in bp_text
+    assert "Reforging Bench" not in bp_text
+
+    # Day-0 regex catches new 1.0 wording without version lock-in
+    ailment_pat = next(pat for tag, pat, _ in day0._TAG_PATTERNS if tag == "ailment_bridge")
+    assert ailment_pat.search("Poisons you inflict are Necrotic Poison")
+    assert ailment_pat.search("Inflicts Decay on Hit")
+    assert ailment_pat.search("Opening Blows against Full Life")
+
+
+def test_knowledge_service_surfaces_patch_1_0_deltas(service: KnowledgeService) -> None:
+    hits = service.search("Surprise Attack", category="patch_delta", limit=5)
+    assert hits and hits[0].kind == "patch_delta"
+    assert hits[0].title == "Surprise Attack"
+    assert hits[0].metadata["renamed_from"] == "Blind I"
+
+    dome = service.inspect_unique("The Brass Dome")
+    assert dome.patch_1_0_delta is not None
+    assert dome.patch_1_0_delta.change_type == "nerfed"
+
+    cyclone = service.inspect_gem("Cyclone")
+    assert cyclone.name == "Cyclone"
+    assert cyclone.patch_1_0_delta is not None
+    assert cyclone.patch_1_0_delta.patch == "1.0.1"
+    assert "~28%" in cyclone.patch_1_0_delta.details[0]
+
+    # A4: Beetlebite no longer drops from The King in the Mists (moved to Act 2 in 1.0.0)
+    king_report = service.inspect_boss("The King in the Mists")
+    assert king_report.bosses
+    king_notes = " ".join(king_report.bosses[0].notes)
+    assert "Ingenuity" in king_notes
+    assert "Beetlebite" not in king_notes
+
+
+def test_inspect_exact_localized_names_by_category(service: KnowledgeService) -> None:
+    assert service.inspect_gem("瀆神").name == "Blasphemy"
+    assert service.inspect_augment("充能符文", limit=1)[0].name == "Charging Rune"
+
+
+@pytest.mark.parametrize(
+    "name, category, expected",
+    [("瀆神", "gem", "Blasphemy"), ("充能符文", "augment", "Charging Rune")],
+)
+def test_search_exact_localized_names_by_category(
+    service: KnowledgeService, name: str, category: str, expected: str
+) -> None:
+    assert [hit.title for hit in service.search(name, category, 1)] == [expected]
+
+
+def test_infusion_verification_obeys_limit(service: KnowledgeService) -> None:
+    report = service.verify_mechanics("infusion", limit=1)
+    assert report.checked_cards == 1
+    assert [card.slug for card in report.cards] == ["elemental_infusions"]
+
+
+def test_explain_mechanic_resolves_skill_and_keystone_entities(service: KnowledgeService) -> None:
+    trap = service.explain_mechanic("Freezing Trap", limit=3)
+    assert trap.entity is not None and trap.entity.kind == "active_gem"
+    assert "freezing_trap_and_concussive_trap_1_0" in [f.slug for f in trap.facts]
+    assert "Freeze" in [k.term for k in trap.keywords]
+
+    cyclone = service.explain_mechanic("Cyclone", limit=3)
+    assert cyclone.entity is not None and "channelling" in cyclone.entity.tags
+    assert all("runeforg" not in f.slug and "anvil" not in f.slug for f in cyclone.facts)
+
+    keystone = service.explain_mechanic("Chaos Inoculation", limit=3)
+    assert keystone.entity is not None and keystone.entity.kind == "keystone"
+    assert keystone.facts[0].slug == "keystone_chaos_inoculation"
+
+
+def test_indexed_passive_prefix_preserves_like_wildcards(service: KnowledgeService) -> None:
+    db = service.db
+    for text in ("Poison", "Fire", "cha_s", "spell%", "[a]", "a?b", "x*y"):
+        traced: list[str] = []
+        db.connection.set_trace_callback(traced.append)
+        try:
+            service.search(text)
+        finally:
+            db.connection.set_trace_callback(None)
+        names = next(sql for sql in traced if "lower(en_name) GLOB" in sql)
+        old = db.query_all(
+            "SELECT DISTINCT en_name FROM entity_names WHERE category = 'passive' "
+            "AND (lower(en_name) = ? OR lower(en_name) LIKE ?) LIMIT 12",
+            (text.lower(), text.lower() + "%"),
+        )
+        assert db.query_all(names) == old
+        if text == "Poison":
+            nodes = next(sql for sql in traced if "lower(name) GLOB" in sql)
+            for sql, index in ((names, "idx_entity_names_en"), (nodes, "idx_passive_nodes_name")):
+                plan = db.query_all("EXPLAIN QUERY PLAN " + sql)
+                assert any("SEARCH" in row[3] and index in row[3] for row in plan)

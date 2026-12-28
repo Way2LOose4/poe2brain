@@ -5,16 +5,29 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from poe2brain.config import DEFAULT_LEAGUE, GameRealm, get_game_realm
-from poe2brain.crafting import (
-    CraftingMod,
-    CraftingState,
-    find_craft_sweetspot,
-    recommend_craft_next,
-)
+from poe2brain.crafting import odds
 from poe2brain.mcp import common
-from poe2brain.models.common import AffixSide
-from poe2brain.models.items import ItemRarity
-from poe2brain.trade import parse_clipboard_item
+from poe2brain.trade.price_snapshot import resolve_crafting_prices
+
+
+def execute_craft_mods(
+    *,
+    base: str,
+    ilvl: int = 82,
+    side: str | None = None,
+    tag: str | None = None,
+    min_tier: int | None = None,
+    source_pool: str = "normal",
+) -> dict[str, Any]:
+    planner = common.get_crafting_planner()
+    return planner.engine.list_mod_pool(
+        base,
+        ilvl=ilvl,
+        side=side,
+        tag=tag,
+        min_tier=min_tier,
+        source_pool=source_pool,
+    )
 
 
 def execute_craft_odds(
@@ -24,210 +37,96 @@ def execute_craft_odds(
     lever: str | None = None,
     target: list[str] | str | None = None,
     omen: list[str] | str | None = None,
+    block: list[str] | str | None = None,
+    side_split: bool = False,
+    simulate: int | None = None,
+    sim_seed: int = 42,
     item_text: str | None = None,
     protect_existing_targets: bool = True,
     league: str = DEFAULT_LEAGUE,
     offline_prices: bool = False,
+    compare_omens: bool = False,
 ) -> dict[str, Any]:
-    planner = common.get_crafting_planner()
-    engine = planner.engine
-    omens = common._coerce_str_list(omen)
-    targets = common._coerce_str_list(target)
-
-    # Validate lever & omens upfront so RemovedLeverError surfaces immediately
-    lv_entry = engine.resolve_lever(lever) if lever else None
-    omen_entries = [engine.resolve_lever(om) for om in omens]
-    base_entry = engine.resolve_base(base)
-
-    prices, price_source = common.resolve_live_crafting_prices(league, offline_only=offline_prices)
-    quote_league = None if get_game_realm() == GameRealm.CN else league
-
-    if item_text:
-        parsed_item = parse_clipboard_item(item_text)
-        state = engine.parse_state_from_item(parsed_item)
-    else:
-        assumed_rarity = ItemRarity.NORMAL
-        if lv_entry is not None:
-            if "Transmutation" in lv_entry.name or "Alchemy" in lv_entry.name:
-                assumed_rarity = ItemRarity.NORMAL
-            elif (
-                "Augmentation" in lv_entry.name
-                or "Regal" in lv_entry.name
-                or lv_entry.category == "essence"
-            ):
-                assumed_rarity = ItemRarity.MAGIC
-            else:
-                assumed_rarity = ItemRarity.RARE
-        state = CraftingState(base=base_entry, ilvl=ilvl, rarity=assumed_rarity)
-
-        # If evaluating a swap/removal/fracture lever on a synthetic blank Rare state,
-        # seed neutral removable filler mod(s) so single-step odds are immediately meaningful.
-        if lv_entry is not None and not state.mods:
-            needs_removable = (
-                "Chaos" in lv_entry.name
-                or "Annulment" in lv_entry.name
-                or lv_entry.category in ("perfect_or_corrupted_essence", "alloy")
-            )
-            if needs_removable:
-                has_light = any(o.lever_id == "omen_of_light" for o in omen_entries)
-                req_side = next(
-                    (
-                        o.omen_side_constraint
-                        for o in omen_entries
-                        if o.omen_side_constraint is not None
-                    ),
-                    AffixSide.PREFIX,
-                )
-                filler = CraftingMod(
-                    mod_id="__synthetic_removable__",
-                    mod_type="__synthetic_removable__",
-                    family_id="__synthetic_removable__",
-                    families=("__synthetic_removable__",),
-                    affix_side=req_side,
-                    display_tier=9,
-                    required_level=1,
-                    stat_text="Synthetic removable modifier",
-                    is_desecrated=has_light,
-                )
-                state.mods.append(filler)
-            elif "Fracturing" in lv_entry.name:
-                # 4-mod Rare with 1 target + 3 fillers = optimal 25% fracture baseline
-                target_id = "__target__"
-                if targets:
-                    sp0 = engine.resolve_target(base_entry.poe2db_slug, targets[0], ilvl)
-                    if sp0.matching_entries:
-                        state.mods.append(CraftingMod.from_entry(sp0.matching_entries[0]))
-                        target_id = sp0.matching_entries[0].mod_id
-                while len(state.mods) < 4:
-                    idx = len(state.mods)
-                    state.mods.append(
-                        CraftingMod(
-                            mod_id=f"__filler_{idx}__" if idx > 0 else target_id,
-                            mod_type=f"__filler_{idx}__",
-                            family_id=f"__filler_{idx}__",
-                            families=(f"__filler_{idx}__",),
-                            affix_side=AffixSide.PREFIX if idx < 2 else AffixSide.SUFFIX,
-                            display_tier=8,
-                            required_level=1,
-                            stat_text=f"Filler modifier #{idx}",
-                        )
-                    )
-
-    if not targets:
-        if lv_entry is not None and lv_entry.forced_mods:
-            forced = engine._lookup_forced_mod_entry(base_entry, lv_entry)
-            if forced is not None:
-                targets = [forced.mod_id]
-        if not targets:
-            pool_name = (
-                "desecrated"
-                if (
-                    lv_entry is not None
-                    and any(b in lv_entry.name for b in ("Jawbone", "Rib", "Collarbone"))
-                )
-                else "normal"
-            )
-            t1_mods = [
-                m
-                for m in engine.get_mod_tiers(base_entry.poe2db_slug, pool_name)
-                if m.display_tier == 1 and m.required_level <= ilvl and m.weight > 0
-            ][:6]
-            if t1_mods:
-                evals = []
-                for m in t1_mods:
-                    step_evals = planner.evaluate_step(
-                        base_entry.name,
-                        ilvl,
-                        [m.mod_id],
-                        starting_state=state,
-                        lever=lever,
-                        omens=omens or None,
-                        currency_prices_ex=prices,
-                        use_fallback_prices=True,
-                        protect_existing_targets=protect_existing_targets,
-                    )
-                    if step_evals:
-                        raw_note = step_evals[0].notes or ""
-                        note_str = (
-                            f"{m.stat_text} (T1, ilvl {m.required_level}); {raw_note}"
-                        ).strip("; ")
-                        ev = step_evals[0].model_copy(update={"notes": note_str})
-                        evals.append(ev)
-                primary = evals[0].model_dump(mode="json") if evals else {}
-                return {
-                    **primary,
-                    "base_type": base_entry.name,
-                    "ilvl": ilvl,
-                    "league": quote_league,
-                    "price_source": price_source,
-                    "assumed_rarity": state.rarity.value,
-                    "evaluations": [e.model_dump(mode="json") for e in evals],
-                }
-
-    if (
-        lv_entry is not None
-        and "Fracturing" in lv_entry.name
-        and targets
-        and not item_text
-        and len(state.mods) >= 4
-    ):
-        sp0 = engine.resolve_target(base_entry.poe2db_slug, targets[0], ilvl)
-        res_f = engine.evaluate_action(
-            state, set(sp0.matching_mod_ids), lv_entry.name, omens or None
-        )
-        from poe2brain.crafting.planner import PriceBook
-        from poe2brain.models.crafting import CraftActionEval
-
-        pb = PriceBook.build(prices, use_fallback_prices=True)
-        cost_f = pb.action_cost(res_f.lever, res_f.omens, use_category_fallback=True)
-        exp_att = (1.0 / res_f.hit_probability) if res_f.hit_probability > 0 else None
-        ev_obj = CraftActionEval(
-            lever_id=res_f.lever.lever_id,
-            action_label=res_f.lever.name,
-            step_cost_exalted=round(cost_f, 4) if cost_f is not None else None,
-            hit_probability=round(res_f.hit_probability, 6),
-            expected_attempts_to_hit=round(exp_att, 3) if exp_att else None,
-            expected_cost_to_hit_exalted=(
-                round(cost_f * exp_att, 3) if (cost_f is not None and exp_att) else None
-            ),
-            eligible_pool_weight=res_f.eligible_pool_weight,
-            target_weight=res_f.target_weight,
-            notes=res_f.notes,
-        )
-        dumped = ev_obj.model_dump(mode="json")
-        return {
-            **dumped,
-            "base_type": base_entry.name,
-            "ilvl": ilvl,
-            "league": quote_league,
-            "price_source": price_source,
-            "assumed_rarity": state.rarity.value,
-            "evaluations": [dumped],
-        }
-
-    evals = planner.evaluate_step(
-        base_entry.name,
-        ilvl,
-        targets,
-        starting_state=state,
+    return odds.execute_craft_odds(
+        get_planner=common.get_crafting_planner,
+        base=base,
+        ilvl=ilvl,
         lever=lever,
-        omens=omens or None,
-        currency_prices_ex=prices,
-        use_fallback_prices=True,
+        target=target,
+        omen=omen,
+        compare_omens=compare_omens,
+        block=block,
+        side_split=side_split,
+        simulate=simulate,
+        sim_seed=sim_seed,
+        item_text=item_text,
         protect_existing_targets=protect_existing_targets,
+        league=league,
+        offline_prices=offline_prices,
     )
-    eval_dicts = [e.model_dump(mode="json") for e in evals]
-    primary = eval_dicts[0] if eval_dicts else {}
+
+
+def compare_craft_routes(
+    *,
+    league: str,
+    offline_prices: bool = False,
+    finished_search: dict[str, Any] | None = None,
+    finished_ex: float | None = None,
+    semi_finished: dict[str, Any] | None = None,
+    from_zero: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from poe2brain.config import CN_LEAGUE, CURRENT_LEAGUE, trade_league
+    from poe2brain.crafting.decision import compare_route_costs
+    from poe2brain.trade.link_builder import build_trade_link
+
+    if trade_league(league).lower() not in (CURRENT_LEAGUE.lower(), "standard", CN_LEAGUE, "永久"):
+        raise ValueError("Route comparisons require Softcore Trade.")
+    market = None
+    if finished_search is not None:
+        if offline_prices:
+            raise ValueError("Use finished_ex for an offline comparison.")
+        if finished_ex is not None:
+            raise ValueError("Choose a finished_search or a finished_ex quote.")
+        if not (finished_search.get("weight_groups") or finished_search.get("weighted_stats")):
+            raise ValueError("Provide weighted_stats or weight_groups for a finished search.")
+        if any(finished_search.get(k) for k in ("exchange_have", "exchange_want", "adaptive")):
+            raise ValueError("Use a fixed, weighted finished item search.")
+        options = dict(finished_search)
+        if weights := options.pop("weighted_stats", None):
+            options["weight_groups"] = [
+                dict(
+                    stats=weights,
+                    min=options.pop("min_weight", None),
+                    max=options.pop("max_weight", None),
+                ),
+                *(options.get("weight_groups") or []),
+            ]
+        options.update(
+            league=league,
+            status="securable",
+            buyout_only=True,
+            securable=True,
+            online=False,
+            sort="price_asc",
+            live=True,
+            fetch_sample=10,
+            trade2_client=common.get_trade2_client(),
+        )
+        search = build_trade_link(**options)
+        asks = [row for row in search.sample_listings if row.sale_type == "securable"]
+        best = min(asks, key=lambda row: row.price_exalted, default=None)
+        finished_ex = best.price_exalted if best else None
+        market = {
+            "url": search.prefilled_url,
+            "sample_size": len(asks),
+            "listing_id": best.listing_id if best else None,
+            "warnings": search.warnings,
+        }
     return {
-        **primary,
-        "base_type": base_entry.name,
-        "ilvl": ilvl,
-        "league": quote_league,
-        "price_source": price_source,
-        "assumed_rarity": state.rarity.value,
-        "protect_existing_targets": protect_existing_targets,
-        "targets": targets,
-        "evaluations": eval_dicts,
+        **compare_route_costs(
+            finished_ex=finished_ex, semi_finished=semi_finished, from_zero=from_zero
+        ),
+        "finished_sample": market,
     }
 
 
@@ -236,7 +135,11 @@ def execute_craft_plan(
     base: str | None = None,
     ilvl: int = 82,
     target: list[str] | str | None = None,
-    buy_exalted: float | None = None,
+    flex: list[str] | str | None = None,
+    jackpot: list[str] | str | None = None,
+    block: list[str] | str | None = None,
+    v2: bool = False,
+    buy_exalted: float | Literal["live"] | None = None,
     sims: int = 3000,
     base_cost_exalted: float = 0.0,
     item_text: str | None = None,
@@ -246,11 +149,21 @@ def execute_craft_plan(
     auto_target_slot: str | None = None,
     pob_slot: str = "main",
     max_targets: int = 2,
+    exploit_mode: bool = False,
 ) -> dict[str, Any]:
     planner = common.get_crafting_planner()
-    prices, price_source = common.resolve_live_crafting_prices(league, offline_only=offline_prices)
+    prices, pricing = resolve_crafting_prices(league, offline_only=offline_prices)
+    flex_list = common._coerce_str_list(flex)
+    jackpot_list = common._coerce_str_list(jackpot)
+    block_list = common._coerce_str_list(block)
+    use_v2 = bool(v2 or flex_list or jackpot_list)
 
-    if auto_target_slot:
+    if buy_exalted == "live" and (
+        offline_prices or auto_target_slot or use_v2 or item_text or base_cost_exalted or block_list
+    ):
+        raise ValueError("Live comparison needs a clean base and explicit target mods only.")
+
+    if auto_target_slot and not use_v2:
         from poe2brain.crafting.auto_target import derive_auto_craft_targets
 
         svc = common.get_build_service()
@@ -267,9 +180,10 @@ def execute_craft_plan(
             planner=planner,
             currency_prices_ex=prices,
             n_sims=sims,
+            exploit_mode=exploit_mode,
         )
         out = auto_rep.plan.model_dump(mode="json")
-        out["price_source"] = price_source
+        out.update(pricing)
         out["auto_target"] = {
             "equip_slot": auto_rep.equip_slot,
             "inferred_base": auto_rep.inferred_base,
@@ -288,9 +202,9 @@ def execute_craft_plan(
     if not base:
         raise ValueError("Provide --base / base (or pass --auto-target-slot / auto_target_slot).")
     targets = common._coerce_str_list(target)
-    if not targets:
+    if not targets and not flex_list:
         raise ValueError(
-            "Provide at least one target modifier via --target / target "
+            "Provide at least one target modifier via --target/--want or --flex "
             "(or pass --auto-target-slot / auto_target_slot)."
         )
 
@@ -300,40 +214,99 @@ def execute_craft_plan(
         if "homogenis" in t_low or "homogeniz" in t_low or "recombinat" in t_low:
             planner.engine.resolve_lever(t)
 
-    starting_state = parse_clipboard_item(item_text) if item_text else None
+    if item_text:
+        from poe2brain.trade.item_parser import parse_clipboard_item
+
+        starting_state = parse_clipboard_item(item_text)
+    else:
+        starting_state = None
+    if use_v2:
+        from poe2brain.crafting.hypergraph import plan_craft_v2
+
+        plan_v2 = plan_craft_v2(
+            planner.engine,
+            base=base,
+            ilvl=ilvl,
+            want_mods=targets,
+            flex_exprs=flex_list,
+            jackpot_exprs=jackpot_list,
+            blocked_mods=block_list,
+            currency_prices_ex=prices,
+            pricing=pricing,
+            starting_state=starting_state,
+            exploit_mode=exploit_mode,
+            base_cost_ex=base_cost_exalted,
+            buy_price_ex=buy_exalted,
+            trade_url=trade_url,
+            league=league,
+            n_sims=sims,
+            use_fallback_prices=True,
+        )
+        out = plan_v2.model_dump(mode="json")
+        out.update(pricing)
+        if get_game_realm() == GameRealm.CN:
+            out["league"] = None
+        return out
+
+    market = None
+    if buy_exalted == "live":
+        from poe2brain.crafting.profit_pricing import quote_craft_market
+
+        if (
+            not prices
+            or not pricing["price_source"].startswith("live_economy:")
+            or common.get_economy_service().get_snapshot_freshness(league)["stale"]
+        ):
+            raise ValueError("No live crafting prices available for this league.")
+        market = quote_craft_market(
+            planner.engine, common.get_trade2_client(), base, ilvl, targets, league, prices
+        )
+        base_cost_exalted = market["base"]["median_exalted"]
+        buy_exalted = market["finished"]["median_exalted"]
+        trade_url = market["finished"]["trade_url"]
+        if base_cost_exalted is None:
+            raise ValueError("No comparable clean base listings. Supply a base cost and buy price.")
+
     plan = planner.plan_craft(
         base=base,
         ilvl=ilvl,
         target_mods=targets,
         currency_prices_ex=prices,
+        blocked_mods=block_list or None,
+        exploit_mode=exploit_mode,
         starting_state=starting_state,
         base_cost_ex=base_cost_exalted,
         buy_price_ex=buy_exalted,
         trade_url=trade_url,
         league=league,
         n_sims=sims,
-        use_fallback_prices=True,
+        use_fallback_prices=market is None,
     )
     out = plan.model_dump(mode="json")
-    out["price_source"] = price_source
+    if market is not None:
+        out["market"] = market
+    out.update(pricing)
     if get_game_realm() == GameRealm.CN:
         out["league"] = None
     return out
 
 
-@common._mcp_tool
 def poe2_craft_odds(
     base: str,
     ilvl: int = 82,
     lever: str | None = None,
     target: list[str] | str | None = None,
     omen: list[str] | str | None = None,
+    block: list[str] | str | None = None,
+    side_split: bool = False,
+    simulate: int | None = None,
     item_text: str | None = None,
     protect_existing_targets: bool = True,
     offline_prices: bool = False,
     league: str = DEFAULT_LEAGUE,
+    compare_omens: bool = False,
 ) -> dict[str, Any]:
-    """Compute exact PoE2 0.5.5 conditional mod-pool hit odds and step cost (CraftActionEval)."""
+    """Odds and omen costs."""
     return common._safe_tool_call(
         lambda: execute_craft_odds(
             base=base,
@@ -341,6 +314,10 @@ def poe2_craft_odds(
             lever=lever,
             target=target,
             omen=omen,
+            compare_omens=compare_omens,
+            block=block,
+            side_split=side_split,
+            simulate=simulate,
             item_text=item_text,
             protect_existing_targets=protect_existing_targets,
             offline_prices=offline_prices,
@@ -349,12 +326,15 @@ def poe2_craft_odds(
     )
 
 
-@common._mcp_tool
 def poe2_craft_plan(
     base: str | None = None,
     target: list[str] | str | None = None,
+    flex: list[str] | str | None = None,
+    jackpot: list[str] | str | None = None,
+    block: list[str] | str | None = None,
+    v2: bool = False,
     ilvl: int = 82,
-    buy_exalted: float | None = None,
+    buy_exalted: float | Literal["live"] | None = None,
     sims: int = 3000,
     base_cost_exalted: float = 0.0,
     item_text: str | None = None,
@@ -363,13 +343,31 @@ def poe2_craft_plan(
     auto_target_slot: str | None = None,
     pob_slot: str = "main",
     max_targets: int = 2,
+    exploit_mode: bool = False,
+    compare_routes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Solve optimal PoE2 0.5.5 crafting policy, percentiles, buy-vs-craft, or PoB2 auto-target."""
+    """buy_exalted=live uses Trade2. compare_routes takes finished_ex or weighted
+    finished_search, semi_finished and from_zero. Each route needs base_ex, attempt_ex,
+    success (joint probability), optional continue_chance, continue_ex and finish_ex.
+    Replace probabilities with rolls (base and ilvl or item_text, targets and currencies)
+    for one or two natural rolls. Include the second currency cost in continue_ex.
+    """
+    if compare_routes is not None:
+        return common._safe_tool_call(
+            lambda: compare_craft_routes(
+                league=league, offline_prices=offline_prices, **compare_routes
+            )
+        )
     return common._safe_tool_call(
         lambda: execute_craft_plan(
+            exploit_mode=exploit_mode,
             base=base,
             ilvl=ilvl,
             target=target,
+            flex=flex,
+            jackpot=jackpot,
+            block=block,
+            v2=v2,
             buy_exalted=buy_exalted,
             sims=sims,
             base_cost_exalted=base_cost_exalted,
@@ -392,6 +390,7 @@ def execute_scan_craft_profit(
     max_trade_queries: int = 8,
     sims: int = 3000,
     league: str = DEFAULT_LEAGUE,
+    full: bool = False,
 ) -> dict[str, Any]:
     norm_budget = budget.strip().lower()
     if norm_budget not in ("all", "low", "mid", "high"):
@@ -410,10 +409,13 @@ def execute_scan_craft_profit(
         max_trade_queries=max_trade_queries,
         n_sims=sims,
     )
-    return report.model_dump(mode="json")
+    if full:
+        return {**report.model_dump(mode="json"), "_payload_mode": "full"}
+    from poe2brain.crafting.profit import format_craft_profit_slim
+
+    return format_craft_profit_slim(report)
 
 
-@common._mcp_tool
 def poe2_scan_craft_profit(
     budget: Literal["all", "low", "mid", "high"] = "all",
     max_budget_divine: float | None = None,
@@ -422,8 +424,9 @@ def poe2_scan_craft_profit(
     max_trade_queries: int = 8,
     sims: int = 3000,
     league: str = DEFAULT_LEAGUE,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """Scan & rank profitable PoE2 0.5.5 crafts with live costs, p50/p80, exit prices, and ROI."""
+    """Rank crafts."""
     return common._safe_tool_call(
         lambda: execute_scan_craft_profit(
             budget=budget,
@@ -433,6 +436,7 @@ def poe2_scan_craft_profit(
             max_trade_queries=max_trade_queries,
             sims=sims,
             league=league,
+            full=full,
         )
     )
 
@@ -440,55 +444,106 @@ def poe2_scan_craft_profit(
 def execute_craft_next(
     *,
     item_text: str,
-    target: list[str] | str,
+    target: list[str] | str | None = None,
+    flex: list[str] | str | None = None,
+    jackpot: list[str] | str | None = None,
+    v2: bool = False,
     buy_exalted: float | None = None,
     base_cost_exalted: float | None = None,
     protect_existing: bool = True,
     max_options: int = 8,
+    exploit_mode: bool = False,
     league: str = DEFAULT_LEAGUE,
     offline_prices: bool = False,
 ) -> dict[str, Any]:
     planner = common.get_crafting_planner()
     targets = common._coerce_str_list(target)
+    flexes = common._coerce_str_list(flex)
+    jackpots = common._coerce_str_list(jackpot)
+    from poe2brain.crafting.next_step import recommend_craft_next
+
     report = recommend_craft_next(
         planner.engine,
         planner,
         item_text=item_text,
         target_mods=targets,
+        flex_exprs=flexes,
+        jackpot_exprs=jackpots,
+        use_v2=v2,
         buy_price_ex=buy_exalted,
         base_cost_ex=base_cost_exalted,
         league=league,
         offline_prices=offline_prices,
         protect_existing=protect_existing,
         max_options=max_options,
+        exploit_mode=exploit_mode,
     )
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_craft_next(
-    item_text: str,
-    target: list[str] | str,
+    item_text: str | None = None,
+    target: list[str] | str | None = None,
+    flex: list[str] | str | None = None,
+    jackpot: list[str] | str | None = None,
+    v2: bool = False,
     buy_exalted: float | None = None,
     base_cost_exalted: float | None = None,
     protect_existing: bool = True,
     max_options: int = 8,
     league: str = DEFAULT_LEAGUE,
     offline_prices: bool = False,
+    session: str | None = None,
+    base: str | None = None,
+    ilvl: int | None = None,
+    mods: list[str] | None = None,
+    rarity: str | None = None,
+    seed: int | None = None,
+    apply: str | None = None,
+    mod_index: int | None = None,
+    exploit_mode: bool = False,
+    undo: bool = False,
+    omen: list[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Recommend the optimal next orb/omen and stop-loss verdict for a half-crafted PoE2 item."""
-    return common._safe_tool_call(
-        lambda: execute_craft_next(
+    """Advice or practice."""
+
+    def _run() -> dict[str, Any]:
+        if session is not None:
+            from poe2brain.crafting.practice import execute_practice
+
+            return execute_practice(
+                common.get_crafting_planner().engine,
+                session=session,
+                item_text=item_text,
+                base=base,
+                ilvl=ilvl,
+                mods=mods,
+                rarity=rarity,
+                seed=seed,
+                apply=apply,
+                mod_index=mod_index,
+                exploit_mode=exploit_mode,
+                undo=undo,
+                omens=common._coerce_str_list(omen),
+            )
+        if not item_text:
+            raise ValueError("Provide item_text for advice or session for practice.")
+        return execute_craft_next(
             item_text=item_text,
             target=target,
+            flex=flex,
+            jackpot=jackpot,
+            v2=v2,
             buy_exalted=buy_exalted,
             base_cost_exalted=base_cost_exalted,
             protect_existing=protect_existing,
             max_options=max_options,
+            exploit_mode=exploit_mode,
             league=league,
             offline_prices=offline_prices,
         )
-    )
+
+    return common._safe_tool_call(_run)
 
 
 def execute_craft_sweetspot(
@@ -501,6 +556,8 @@ def execute_craft_sweetspot(
 ) -> dict[str, Any]:
     planner = common.get_crafting_planner()
     targets = common._coerce_str_list(target)
+    from poe2brain.crafting.next_step import find_craft_sweetspot
+
     report = find_craft_sweetspot(
         planner.engine,
         base=base,
@@ -512,7 +569,6 @@ def execute_craft_sweetspot(
     return report.model_dump(mode="json")
 
 
-@common._mcp_tool
 def poe2_craft_sweetspot(
     base: str,
     target: list[str] | str,
@@ -520,7 +576,7 @@ def poe2_craft_sweetspot(
     min_ilvl: int = 1,
     max_ilvl: int = 84,
 ) -> dict[str, Any]:
-    """Find the optimal item level (ilvl) unlocking target mods with minimal pool dilution."""
+    """Best item level."""
     return common._safe_tool_call(
         lambda: execute_craft_sweetspot(
             base=base,
@@ -535,29 +591,50 @@ def poe2_craft_sweetspot(
 def execute_craft_omens(
     *,
     league: str = DEFAULT_LEAGUE,
-    offline_prices: bool = True,
+    offline_prices: bool = False,
     include_legacy: bool = True,
 ) -> dict[str, Any]:
-    from poe2brain.crafting.auto_target import list_crafting_omens
-
-    report = list_crafting_omens(
+    return odds.execute_craft_omens(
         league=league,
         offline_prices=offline_prices,
         include_legacy=include_legacy,
     )
-    out = report.model_dump(mode="json")
-    if get_game_realm() == GameRealm.CN:
-        out["league"] = None
-    return out
 
 
-@common._mcp_tool
+def poe2_craft_semi_plan(
+    slot: str,
+    ilvl: int = 82,
+    item_text: str | None = None,
+    target_spec: dict[str, Any] | None = None,
+    prices_ex: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """List active recipes or price a pasted item with label, bounds, retained and base_price."""
+    from poe2brain.crafting.mdp_solver import PriceBook
+    from poe2brain.crafting.synthesize import synthesize_expected_item
+    from poe2brain.trade.finishing import evaluate_finishing_plan, semi_recipes
+    from poe2brain.trade.item_parser import parse_clipboard_item
+
+    def compute() -> dict[str, Any]:
+        engine = common.get_crafting_planner().engine
+        if not item_text:
+            return semi_recipes(engine, slot, ilvl)
+        if not target_spec:
+            raise ValueError("Provide target_spec for a pasted item.")
+        item = parse_clipboard_item(item_text)
+        plan = evaluate_finishing_plan(
+            engine, PriceBook.build(prices_ex, use_fallback_prices=False), item, target_spec
+        )
+        return {"plan": plan, "item_text": synthesize_expected_item(item, plan) if plan else None}
+
+    return common._safe_tool_call(compute)
+
+
 def poe2_craft_omens(
     league: str = DEFAULT_LEAGUE,
-    offline_prices: bool = True,
+    offline_prices: bool = False,
     include_legacy: bool = True,
 ) -> dict[str, Any]:
-    """List every Patch 0.5.5 crafting Omen with modeled/unmodeled status, reason, and price."""
+    """Omen costs."""
     return common._safe_tool_call(
         lambda: execute_craft_omens(
             league=league,

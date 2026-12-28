@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS builds (
     keystones_json TEXT NOT NULL DEFAULT '[]',
     ascendancy_notables_json TEXT NOT NULL DEFAULT '[]',
     anoints_json TEXT NOT NULL DEFAULT '[]',
+    passive_notables_json TEXT NOT NULL DEFAULT '[]',
+    notes_json TEXT NOT NULL DEFAULT '[]',
+    skill_groups_json TEXT NOT NULL DEFAULT '[]',
     mobility_tags_json TEXT NOT NULL DEFAULT '[]',
     t0_chase_uniques_json TEXT NOT NULL DEFAULT '[]',
     total_dps REAL NOT NULL DEFAULT 0.0,
@@ -93,6 +96,7 @@ CREATE TABLE IF NOT EXISTS sync_meta (
 """
 
 _LIST_FIELDS: tuple[str, ...] = (
+    "notes",
     "active_skills",
     "support_gems",
     "unique_items",
@@ -100,9 +104,26 @@ _LIST_FIELDS: tuple[str, ...] = (
     "keystones",
     "ascendancy_notables",
     "anoints",
+    "passive_notables",
     "mobility_tags",
     "t0_chase_uniques",
 )
+
+
+def _dump_json_list(val: Any) -> str:
+    if not val:
+        return "[]"
+    return json.dumps(list(val), ensure_ascii=False, separators=(",", ":"))
+
+
+def _load_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
 
 
 def normalize_league_slug(league: str) -> str:
@@ -185,7 +206,11 @@ def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:
         "pob_code": row["pob_code"],
     }
     for field in _LIST_FIELDS:
-        rec[field] = _load_list(row[f"{field}_json"])
+        col = f"{field}_json"
+        rec[field] = _load_list(row[col]) if col in row.keys() else []
+    rec["skill_groups"] = (
+        _load_json_list(row["skill_groups_json"]) if "skill_groups_json" in row.keys() else []
+    )
     return rec
 
 
@@ -212,7 +237,7 @@ def _record_to_params(
         int(rank_val) if isinstance(rank_val, int) else None,
         int(exp_val) if isinstance(exp_val, int) else None,
         str(rec.get("fetched_at") or "") or None,
-        str(rec.get("audit_patch") or POE2_PATCH),
+        rec.get("audit_patch") or (POE2_PATCH if rec.get("dewatered_dps") is not None else None),
         str(rec.get("source") or "build_index"),
         1 if rec.get("live_refreshed") else 0,
         str(rec.get("class_name") or "Unknown"),
@@ -226,6 +251,9 @@ def _record_to_params(
         _dump_list(rec.get("keystones")),
         _dump_list(rec.get("ascendancy_notables")),
         _dump_list(rec.get("anoints")),
+        _dump_list(rec.get("passive_notables")),
+        _dump_list(rec.get("notes")),
+        _dump_json_list(rec.get("skill_groups")),
         _dump_list(rec.get("mobility_tags")),
         _dump_list(rec.get("t0_chase_uniques")),
         float(rec.get("total_dps") or 0.0),
@@ -255,7 +283,29 @@ def _record_to_params(
     )
 
 
-_UPSERT_SQL = """
+POB_AUDIT_FIELDS = (
+    "audit_patch",
+    "dewatered_dps",
+    "dps_inflation_pct",
+    "dewatered_ehp",
+    "phys_max_hit",
+    "chaos_max_hit",
+    "movement_speed_mod",
+    "movement_speed_while_using_skill",
+)
+
+_POB_CHANGED_SQL = """(
+    (excluded.pob_hash IS NOT NULL AND excluded.pob_hash IS NOT builds.pob_hash)
+    OR (excluded.pob_code IS NOT NULL AND builds.pob_code IS NOT NULL
+        AND excluded.pob_code != builds.pob_code)
+)"""
+_AUDIT_UPDATES_SQL = ",\n    ".join(
+    f"{field} = CASE WHEN {_POB_CHANGED_SQL} THEN excluded.{field} "
+    f"ELSE COALESCE(excluded.{field}, builds.{field}) END"
+    for field in POB_AUDIT_FIELDS
+)
+
+_UPSERT_SQL = f"""
 INSERT INTO builds (
     league_slug, mode, account_norm, character_norm,
     account, character, league, rank_within_ascendancy, experience,
@@ -263,7 +313,8 @@ INSERT INTO builds (
     class_name, ascendancy_name, level, main_skill,
     active_skills_json, support_gems_json, unique_items_json,
     weapon_types_json, keystones_json, ascendancy_notables_json,
-    anoints_json, mobility_tags_json, t0_chase_uniques_json,
+    anoints_json, passive_notables_json, notes_json, skill_groups_json,
+    mobility_tags_json, t0_chase_uniques_json,
     total_dps, combined_dps, full_dps, effective_dps,
     total_ehp, life, energy_shield, mana, spirit,
     dewatered_dps, dps_inflation_pct, dewatered_ehp,
@@ -271,8 +322,8 @@ INSERT INTO builds (
     movement_speed_mod, movement_speed_while_using_skill,
     ninja_url, pob_hash, pob_code
 ) VALUES (
-    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(league_slug, mode, account_norm, character_norm) DO UPDATE SET
@@ -284,19 +335,14 @@ ON CONFLICT(league_slug, mode, account_norm, character_norm) DO UPDATE SET
         builds.rank_within_ascendancy
     ),
     experience = COALESCE(excluded.experience, builds.experience),
-    fetched_at = CASE
-        WHEN excluded.fetched_at IS NOT NULL
-             AND (builds.fetched_at IS NULL OR excluded.fetched_at >= builds.fetched_at)
-        THEN excluded.fetched_at
-        ELSE builds.fetched_at
-    END,
-    audit_patch = COALESCE(excluded.audit_patch, builds.audit_patch),
+    fetched_at = excluded.fetched_at,
     source = excluded.source,
     live_refreshed = excluded.live_refreshed,
     class_name = excluded.class_name,
     ascendancy_name = COALESCE(excluded.ascendancy_name, builds.ascendancy_name),
     level = excluded.level,
-    main_skill = COALESCE(excluded.main_skill, builds.main_skill),
+    main_skill = CASE WHEN excluded.pob_code IS NOT NULL THEN excluded.main_skill
+                      ELSE COALESCE(excluded.main_skill, builds.main_skill) END,
     active_skills_json = excluded.active_skills_json,
     support_gems_json = excluded.support_gems_json,
     unique_items_json = excluded.unique_items_json,
@@ -304,6 +350,15 @@ ON CONFLICT(league_slug, mode, account_norm, character_norm) DO UPDATE SET
     keystones_json = excluded.keystones_json,
     ascendancy_notables_json = excluded.ascendancy_notables_json,
     anoints_json = excluded.anoints_json,
+    passive_notables_json = CASE
+        WHEN excluded.passive_notables_json != '[]' THEN excluded.passive_notables_json
+        ELSE builds.passive_notables_json
+    END,
+    notes_json = excluded.notes_json,
+    skill_groups_json = CASE
+        WHEN excluded.skill_groups_json != '[]' THEN excluded.skill_groups_json
+        ELSE builds.skill_groups_json
+    END,
     mobility_tags_json = excluded.mobility_tags_json,
     t0_chase_uniques_json = excluded.t0_chase_uniques_json,
     total_dps = excluded.total_dps,
@@ -315,26 +370,19 @@ ON CONFLICT(league_slug, mode, account_norm, character_norm) DO UPDATE SET
     energy_shield = excluded.energy_shield,
     mana = excluded.mana,
     spirit = excluded.spirit,
-    dewatered_dps = COALESCE(excluded.dewatered_dps, builds.dewatered_dps),
-    dps_inflation_pct = COALESCE(excluded.dps_inflation_pct, builds.dps_inflation_pct),
-    dewatered_ehp = COALESCE(excluded.dewatered_ehp, builds.dewatered_ehp),
-    phys_max_hit = COALESCE(excluded.phys_max_hit, builds.phys_max_hit),
-    chaos_max_hit = COALESCE(excluded.chaos_max_hit, builds.chaos_max_hit),
+    {_AUDIT_UPDATES_SQL},
     chaos_immune = CASE
-        WHEN excluded.dewatered_dps IS NOT NULL THEN excluded.chaos_immune
+        WHEN {_POB_CHANGED_SQL} OR excluded.dewatered_dps IS NOT NULL THEN excluded.chaos_immune
         ELSE builds.chaos_immune
     END,
-    movement_speed_mod = COALESCE(excluded.movement_speed_mod, builds.movement_speed_mod),
-    movement_speed_while_using_skill = COALESCE(
-        excluded.movement_speed_while_using_skill,
-        builds.movement_speed_while_using_skill
-    ),
     ninja_url = CASE
         WHEN excluded.ninja_url != '' THEN excluded.ninja_url
         ELSE builds.ninja_url
     END,
     pob_hash = COALESCE(excluded.pob_hash, builds.pob_hash),
-    pob_code = COALESCE(excluded.pob_code, builds.pob_code)
+    pob_code = CASE WHEN {_POB_CHANGED_SQL} THEN excluded.pob_code
+                    ELSE COALESCE(excluded.pob_code, builds.pob_code) END
+WHERE builds.fetched_at IS NULL OR excluded.fetched_at >= builds.fetched_at
 """
 
 
@@ -353,6 +401,14 @@ class BuildStore:
         if not self._initialized:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(builds)").fetchall()
+            }
+            for col_name in ("passive_notables_json", "skill_groups_json", "notes_json"):
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE builds ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'"
+                    )
             conn.commit()
             self._initialized = True
         return conn
@@ -459,25 +515,20 @@ class BuildStore:
         character: str,
         *,
         league_slug: str | None = None,
+        mode: str | None = None,
     ) -> dict[str, Any] | None:
-        acct_n = account.strip().lower()
-        char_n = character.strip().lower()
+        sql = "SELECT * FROM builds WHERE account_norm = ? AND character_norm = ?"
+        args = [account.strip().lower(), character.strip().lower()]
+        if league_slug is not None:
+            sql += " AND league_slug = ?"
+            args.append(league_slug)
+        if mode is not None:
+            sql += " AND mode = ?"
+            args.append(mode)
         with self._lock:
             conn = self._connect()
             try:
-                if league_slug is not None:
-                    row = conn.execute(
-                        "SELECT * FROM builds WHERE league_slug = ? AND account_norm = ? "
-                        "AND character_norm = ? ORDER BY fetched_at DESC LIMIT 1",
-                        (league_slug, acct_n, char_n),
-                    ).fetchone()
-                    if row:
-                        return _row_to_record(row)
-                row = conn.execute(
-                    "SELECT * FROM builds WHERE account_norm = ? AND character_norm = ? "
-                    "ORDER BY fetched_at DESC LIMIT 1",
-                    (acct_n, char_n),
-                ).fetchone()
+                row = conn.execute(sql + " ORDER BY fetched_at DESC LIMIT 1", args).fetchone()
                 return _row_to_record(row) if row else None
             finally:
                 conn.close()
@@ -534,9 +585,10 @@ class BuildStore:
     ) -> BuildIndexSyncReport:
         """Synchronize remote build index slices via ETag conditional GET into SQLite."""
         now_ts = now_fn()
-        last_checked_raw = self.get_meta("last_checked_at")
+        scope = f"slice:{league_slug}:{mode}"
+        last_checked_raw = self.get_meta(f"{scope}:checked_at")
         cached_updated = self.get_meta("manifest_updated_at")
-        cached_etag = self.get_meta("manifest_etag")
+        cached_etag = self.get_meta(f"{scope}:etag")
         existing_total = self.count_builds(league_slug=league_slug, mode=mode)
 
         if (
@@ -576,7 +628,7 @@ class BuildStore:
                     cand_url, headers=headers, follow_redirects=True
                 )
                 if cand_resp.status_code == 304:
-                    self.set_meta("last_checked_at", str(now_ts))
+                    self.set_meta(f"{scope}:checked_at", str(now_ts))
                     return BuildIndexSyncReport(
                         status="not_modified",
                         manifest_url=manifest_url,
@@ -619,27 +671,36 @@ class BuildStore:
         if not isinstance(slices, list):
             slices = []
 
-        # Filter to requested league_slug (and mode if available; else include sc_trade of league)
+        # Filter strictly to requested league_slug and mode (never substitute sc_trade for HC/SSF).
         selected: list[Mapping[str, Any]] = []
         for sl in slices:
             if not isinstance(sl, Mapping):
                 continue
-            sl_league = str(sl.get("league_slug") or "")
+            family = sl.get("league_slug") or sl.get("league")
+            if not family:
+                continue
+            sl_league = normalize_league_slug(str(family))
             sl_mode = str(sl.get("mode") or "sc_trade")
             if league_slug and sl_league and sl_league != league_slug:
                 continue
             if mode and sl_mode != mode:
                 continue
-            selected.append(sl)
+            selected.append({**sl, "league_slug": sl_league})
 
-        if not selected and league_slug and mode and mode != "sc_trade":
-            for sl in slices:
-                if (
-                    isinstance(sl, Mapping)
-                    and str(sl.get("league_slug") or "") == league_slug
-                    and str(sl.get("mode") or "sc_trade") == "sc_trade"
-                ):
-                    selected.append(sl)
+        if not selected:
+            return BuildIndexSyncReport(
+                status="unavailable",
+                manifest_url=manifest_url,
+                store_path=str(self.db_path),
+                league=league_slug,
+                mode=mode,
+                index_updated_at=manifest_updated,
+                total_store_builds=self.count_builds(),
+                notes=[
+                    f"No published build-index slice for {league_slug}/{mode}. "
+                    "Ladder counts do not include PoB exports. Local builds retained."
+                ],
+            )
 
         synced_count = 0
         for sl in selected:
@@ -714,10 +775,10 @@ class BuildStore:
             if sl.get("updated_at"):
                 self.set_meta(f"slice:{sl_league}:{sl_mode}:updated_at", str(sl["updated_at"]))
 
-        self.set_meta("last_checked_at", str(now_ts))
+        self.set_meta(f"{scope}:checked_at", str(now_ts))
         self.set_meta("manifest_updated_at", manifest_updated)
         if new_etag:
-            self.set_meta("manifest_etag", new_etag)
+            self.set_meta(f"{scope}:etag", new_etag)
 
         return BuildIndexSyncReport(
             status="updated",

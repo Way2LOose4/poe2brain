@@ -17,13 +17,24 @@ Pull requests back to this repository are welcome.
 
 # poe2brain — Agent Guide
 
-- **Agent-native data:** Return verified SQLite/PoB2 outputs with explicit structured gaps (`None` = unavailable quote, never `0.0`). Rebuild static gamedata via `uv run python scripts/sync_gamedata.py`; never hand-edit prose or commit live market snapshots.
-- **Cache & test isolation:** Store mutable caches under `get_cache_dir()` (`POE2BRAIN_CACHE_DIR`), never in tracked paths. Tests must never touch the user's real PoE2 filter folder.
-- **Clean-room & ToS:** Vendor only permissive MIT/BSD/Apache upstream data/code with preserved licenses; never copy third-party GPL/AGPL code without permission/CLA. Strictly out-of-game advisor (never read `POESESSID`, inspect game memory, OCR live frames, or automate inputs/whispers; `curl_cffi` applies to third-party hosts only — enforced by `tests/test_repo_invariants.py` and `tests/test_browser_impersonation.py`).
+- **CLI:** 148 commands, including `poe2 ninja anomalies`.
+- **Data:** Return SQLite/PoB2 outputs with explicit gaps (`None`, never `0.0`). Rebuild gamedata via `uv run python scripts/sync_gamedata.py` (`--refresh-poe2db-overlays` re-fetches the verbatim `data/overlays/*.json` PoE2DB backfills); never hand-edit prose or commit live snapshots.
+- **Mechanics:** Parse synced GGG text (`crafting/mechanics.py`); never hardcode per-item solver tables (`tests/test_repo_invariants.py`).
+- **Isolation & ToS:** Mutable caches go in `POE2BRAIN_CACHE_DIR`; tests never touch user filters. Vendor only permissive MIT/BSD/Apache upstream code. Strictly out-of-game (no `POESESSID`, memory inspection, OCR, or input automation).
+- **Headers:** Every tracked `src/poe2brain/**/*.py` file must begin with the canonical 2-line `SPDX-License-Identifier: GPL-3.0-only` + `Section 7 attribution terms in ATTRIBUTION.md.` header (`scripts/check_legal.py`).
 
-## Verification
+## Verify
 
 ```bash
-./scripts/bootstrap_pob2.sh            # One-time LuaJIT + PoB2 bootstrap
-uv run ruff check . && uv run pytest -v && uv run poe2 version --json
+./scripts/bootstrap_pob2.sh && ./scripts/build_craft_core.sh
+uv run ruff check . && uv run python scripts/check_legal.py && uv run pytest -v && uv run poe2 version --json
 ```
+
+Discovery engine gates (Recall@20, Explanation, Noise@20, rename invariance): `uv run python -m benchmarks.discovery.runners --out /tmp/disc --report`.
+
+## Release verification
+
+- Install the built wheel in a clean environment. Run `poe2 version --json` and `poe2 doctor --json` outside the checkout.
+- Confirm the bundled SQLite patch, native PoB2 data and loaded tree version agree. Check the runtime commit against `POB2_PINNED_COMMIT`.
+- Verify the web deployment and Docker image use the release revision and matching PoB2 pin. Check `/api/health` and `/api/version` on global and CN deployments.
+- Match the patch and league in `benchmarks/poe2_bench.json` to the release before running benchmarks.

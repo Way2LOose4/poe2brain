@@ -2,9 +2,9 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, with_config
 
 from poe2brain.models.common import Poe2Model
 
@@ -53,6 +53,12 @@ class BuildStats(Poe2Model):
         validation_alias=AliasChoices("minion_skill_dps", "MinionSkillDPS"),
         description="PoB2's minion DPS for the selected skill, when it has a minion output.",
     )
+    active_trap_limit: int | None = Field(
+        default=None, validation_alias=AliasChoices("active_trap_limit", "ActiveTrapLimit")
+    )
+    active_mine_limit: int | None = Field(
+        default=None, validation_alias=AliasChoices("active_mine_limit", "ActiveMineLimit")
+    )
     total_ehp: float = Field(default=0.0, validation_alias=AliasChoices("total_ehp", "TotalEHP"))
 
     life: float = Field(default=0.0, validation_alias=AliasChoices("life", "Life"))
@@ -64,6 +70,15 @@ class BuildStats(Poe2Model):
     )
     energy_shield: float = Field(
         default=0.0, validation_alias=AliasChoices("energy_shield", "ES", "EnergyShield")
+    )
+    nightguard: float | None = Field(
+        default=None, validation_alias=AliasChoices("nightguard", "Nightguard")
+    )
+    reserved_nightguard: float | None = Field(
+        default=None, validation_alias=AliasChoices("reserved_nightguard", "ReservedNightguard")
+    )
+    unreserved_nightguard: float | None = Field(
+        default=None, validation_alias=AliasChoices("unreserved_nightguard", "UnreservedNightguard")
     )
     es_recharge: float = Field(
         default=0.0, validation_alias=AliasChoices("es_recharge", "EnergyShieldRecharge")
@@ -107,6 +122,18 @@ class BuildStats(Poe2Model):
     lightning_resist: float = Field(
         default=0.0, validation_alias=AliasChoices("lightning_resist", "LightningResist")
     )
+    fire_resist_overcap: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("fire_resist_overcap", "FireResistOverCap"),
+    )
+    cold_resist_overcap: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("cold_resist_overcap", "ColdResistOverCap"),
+    )
+    lightning_resist_overcap: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("lightning_resist_overcap", "LightningResistOverCap"),
+    )
     missing_fire_resist: float = Field(
         default=0.0, validation_alias=AliasChoices("missing_fire_resist", "MissingFireResist")
     )
@@ -119,6 +146,10 @@ class BuildStats(Poe2Model):
     )
     chaos_resist: float = Field(
         default=0.0, validation_alias=AliasChoices("chaos_resist", "ChaosResist")
+    )
+    chaos_resist_overcap: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices("chaos_resist_overcap", "ChaosResistOverCap"),
     )
     chaos_immune: bool = Field(
         default=False, validation_alias=AliasChoices("chaos_immune", "ChaosInoculation")
@@ -221,6 +252,7 @@ class BuildStats(Poe2Model):
     notables: list[str] = Field(default_factory=list)
     ascendancy_notables: list[str] = Field(default_factory=list)
     unresolved_equipment_slots: list[str] = Field(default_factory=list)
+    unmodeled_1_0_elements: list[str] = Field(default_factory=list)
     import_warnings: list[str] = Field(default_factory=list)
     empty_slots_summary: str | None = None
 
@@ -263,6 +295,63 @@ class HcRipRisk(Poe2Model):
     mitigation: str = ""
 
 
+WeaponSetLabel = Literal[
+    "Set 1",
+    "Set 2",
+    "Set 3",
+    "Set 1+2",
+    "Set 1+3",
+    "Set 2+3",
+    "Both",
+    "All",
+]
+
+_WS_LABEL_ALIASES: dict[str, WeaponSetLabel] = {
+    "set 1": "Set 1",
+    "set 2": "Set 2",
+    "set 3": "Set 3",
+    "set 1+2": "Set 1+2",
+    "sets 1, 2": "Set 1+2",
+    "set 1+3": "Set 1+3",
+    "sets 1, 3": "Set 1+3",
+    "set 2+3": "Set 2+3",
+    "sets 2, 3": "Set 2+3",
+    "both": "Both",
+    "all": "All",
+}
+
+
+_WS_LABEL_TO_SETS: dict[WeaponSetLabel, frozenset[int]] = {
+    "Set 1": frozenset({1}),
+    "Set 2": frozenset({2}),
+    "Set 3": frozenset({3}),
+    "Set 1+2": frozenset({1, 2}),
+    "Set 1+3": frozenset({1, 3}),
+    "Set 2+3": frozenset({2, 3}),
+    "Both": frozenset({1, 2}),
+    "All": frozenset({1, 2, 3}),
+}
+
+
+def normalize_weapon_set_label(raw: Any) -> WeaponSetLabel:
+    """Normalize PoB2 v0.25.0 weapon-set labels (e.g. 'Sets 1, 3' -> 'Set 1+3')."""
+    key = " ".join(str(raw or "").strip().lower().split())
+    return _WS_LABEL_ALIASES.get(key, "Both")
+
+
+def weapon_set_includes(ws_label: Any, target: int) -> bool:
+    """Return True if weapon-set label is active on weapon set `target` (1, 2, or 3)."""
+    canon = normalize_weapon_set_label(ws_label)
+    return target in _WS_LABEL_TO_SETS[canon]
+
+
+def weapon_sets_overlap(ws_a: Any, ws_b: Any) -> bool:
+    """Return True if two weapon-set labels share at least one active weapon set (1..3)."""
+    sets_a = _WS_LABEL_TO_SETS[normalize_weapon_set_label(ws_a)]
+    sets_b = _WS_LABEL_TO_SETS[normalize_weapon_set_label(ws_b)]
+    return bool(sets_a & sets_b)
+
+
 class WeaponSwapAudit(Poe2Model):
     has_weapon_swap: bool = False
     active_set: int = 1
@@ -271,6 +360,7 @@ class WeaponSwapAudit(Poe2Model):
     alternate_main_skill: str | None = None
     weapon_set1_passives: int = 0
     weapon_set2_passives: int = 0
+    weapon_set3_passives: int = 0
     alternate_full_dps: float = 0.0
     alternate_total_ehp: float = 0.0
     ehp_drop_pct: float = 0.0
@@ -282,6 +372,7 @@ class WeaponSwapAudit(Poe2Model):
     alternate_resists: dict[str, float] = Field(default_factory=dict)
     newly_uncapped_resists: list[str] = Field(default_factory=list)
     swap_warnings: list[str] = Field(default_factory=list)
+    stats_by_set: dict[int, BuildStats | dict[str, Any]] = Field(default_factory=dict)
 
 
 class UnparsedModifier(Poe2Model):
@@ -293,7 +384,7 @@ class UnparsedModifier(Poe2Model):
 class SkillWeaponSetBinding(Poe2Model):
     group_index: int
     skill_name: str
-    weapon_set: Literal["Set 1", "Set 2", "Both"] = "Both"
+    weapon_set: WeaponSetLabel = "Both"
     weapon_set_locked: bool = False
     slot: str | None = None
     source_item_name: str | None = None
@@ -304,7 +395,7 @@ class SpiritReservationEntry(Poe2Model):
     group_index: int
     skill_name: str
     enabled: bool = True
-    weapon_set: Literal["Set 1", "Set 2", "Both"] = "Both"
+    weapon_set: WeaponSetLabel = "Both"
     active_in_weapon_set: bool = True
     base_flat: float = 0.0
     base_percent: float = 0.0
@@ -326,12 +417,80 @@ class QuestRewardStatus(Poe2Model):
 class UnmodeledMechanicWarning(Poe2Model):
     code: str
     skill_or_item: str
-    severity: Literal["high", "medium", "info"] = "medium"
+    severity: Literal["critical", "high", "medium", "info"] = "medium"
     reason: str
 
 
+class VaalLimbAudit(Poe2Model):
+    equipped_limbs: list[str] = Field(default_factory=list)
+    limb_count: int = 0
+    dps_loss_on_death: float | None = None
+    dps_loss_pct: float | None = None
+    ehp_loss_on_death: float | None = None
+    ehp_loss_pct: float | None = None
+    summary: str = ""
+
+
+class DefenseAvoidance(Poe2Model):
+    evade_chance: float | None
+    block_chance: float | None
+    effective_block_chance: float | None
+    block_chance_max: float | None
+    deflect_chance: float | None
+    deflect_effect: float | None
+    deflection_note: str = "Deflection is probabilistic partial hit mitigation."
+
+
+class DefenseMitigation(Poe2Model):
+    armour: float | None
+    physical_damage_reduction: float | None
+    fire_resist: float | None
+    cold_resist: float | None
+    lightning_resist: float | None
+    chaos_resist: float | None
+    fire_resist_overcap: float | None
+    cold_resist_overcap: float | None
+    lightning_resist_overcap: float | None
+    chaos_resist_overcap: float | None
+    max_hits: dict[str, float | None]
+    runic_ward: float | None
+    sorcery_ward: float | None
+
+
+class DefenseRecovery(Poe2Model):
+    life_regen: float | None
+    es_regen: float | None
+    es_recharge: float | None
+    es_recharge_delay: float | None
+    life_leech_rate: float | None
+    active_charms: list[str] | None
+    charms_disabled_by: str | None
+    recovery_disabling_keystones: list[str]
+
+
+class DefenseLayersBreakdown(Poe2Model):
+    avoidance: DefenseAvoidance
+    mitigation: DefenseMitigation
+    recovery: DefenseRecovery
+
+
+class AffinityProgress(Poe2Model):
+    name: str
+    tag: str
+    required_count: int
+    count: int
+    matching_slots: list[str]
+    shortfall: int
+    unlocked: bool
+    active_effects: list[str]
+    conflicts: dict[str, str]
+    unverified_slots: list[str]
+
+
 class DewateredAudit(Poe2Model):
+    defense_layers: DefenseLayersBreakdown | None = None
     slot_name: str = "main"
+    patch_overlay: str | None = None
     configured_boss: str | None = None
     audited_boss: str | None = None
     raw_stats: BuildStats
@@ -346,12 +505,20 @@ class DewateredAudit(Poe2Model):
     active_skill_telemetry: ActiveSkillTelemetry | None = None
     buff_provenance: dict[str, list[str]] = Field(default_factory=dict)
     unmodeled_mechanics: list[UnmodeledMechanicWarning] = Field(default_factory=list)
+    affinities: list[AffinityProgress] = Field(default_factory=list)
+    sheet_dps_unreliable: bool = False
+    unmodeled_combo_factors: list[str] = Field(default_factory=list)
+    unmodeled_1_0_elements: list[str] = Field(default_factory=list)
+    patch_1_0_entity_deltas: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     warning_codes: list[str] = Field(default_factory=list)
     bottlenecks: list[str] = Field(default_factory=list)
     bottleneck_codes: list[str] = Field(default_factory=list)
     hc_rip_risks: list[HcRipRisk] = Field(default_factory=list)
     attribute_margins: dict[str, int] = Field(default_factory=dict)
+    resist_overcaps: dict[str, float] = Field(default_factory=dict)
+    inactive_bonded_items: list[str] = Field(default_factory=list)
+    vaal_limb_audit: VaalLimbAudit | None = None
     weapon_swap_audit: WeaponSwapAudit | None = None
     pinnacle_ready: bool = True
 
@@ -389,8 +556,25 @@ class RuneSocketRecommendation(Poe2Model):
     can_overwrite_in_socket: bool = True
 
 
+class SlotRuneCandidate(Poe2Model):
+    rank: int = 1
+    equipment_slot: str
+    augment_name: str
+    effect_summary: str
+    sockets_filled: int = 1
+    dps_delta: float = 0.0
+    dps_pct: float = 0.0
+    ehp_delta: float = 0.0
+    ehp_pct: float = 0.0
+    spirit_delta: int = 0
+    unit_cost_exalted: float | None = None
+    total_cost_exalted: float | None = None
+    can_overwrite_in_socket: bool = True
+
+
 class RuneOptimizationReport(Poe2Model):
     slot_name: str = "main"
+    equip_slot: str | None = None
     objective: str = "balanced"
     league: str | None = ""
     total_available_sockets: int = 0
@@ -398,6 +582,7 @@ class RuneOptimizationReport(Poe2Model):
     weapon_sockets: int = 0
     resist_deficits_before: dict[str, float] = Field(default_factory=dict)
     recommendations: list[RuneSocketRecommendation] = Field(default_factory=list)
+    slot_candidates: list[SlotRuneCandidate] = Field(default_factory=list)
     estimated_total_cost_exalted: float | None = None
     pob_verified_dps_delta: float = 0.0
     pob_verified_ehp_delta: float = 0.0
@@ -429,7 +614,43 @@ class DefensivePassiveRespecOption(Poe2Model):
     respec_gold_cost: int = 0
 
 
+TrialVerdict = Literal["ready", "caution", "high_risk"]
+
+
+class SekhemaZarokhReadiness(Poe2Model):
+    verdict: TrialVerdict = "ready"
+    primary_defense: Literal["es_ci", "es_hybrid", "evasion", "armour", "life_pool"] = "life_pool"
+    honour_pool_proxy: float = 0.0
+    movement_speed_pct: float = 0.0
+    has_mobility_skill: bool = False
+    phys_max_hit: float = 0.0
+    ele_max_hit: float = 0.0
+    risk_flags: list[HcRipRisk] = Field(default_factory=list)
+    avoid_afflictions: list[str] = Field(default_factory=list)
+    recommended_boons: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class TrialOfChaosReadiness(Poe2Model):
+    verdict: TrialVerdict = "ready"
+    phys_max_hit: float = 0.0
+    chaos_resist: float = 0.0
+    chaos_max_hit: float = 0.0
+    life_regen: float = 0.0
+    has_crit_mitigation: bool = False
+    risk_flags: list[HcRipRisk] = Field(default_factory=list)
+    avoid_ultimatum_mods: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
+class TrialReadinessReport(Poe2Model):
+    sekhema_zarokh: SekhemaZarokhReadiness
+    trial_of_chaos: TrialOfChaosReadiness
+
+
 class HcRipAuditReport(Poe2Model):
+    session_summary: dict[str, Any] | None = None
+    death_recap_analysis: dict[str, Any] | None = None
     slot_name: str = "main"
     dewatered_audit: DewateredAudit
     max_hits: dict[str, float] = Field(default_factory=dict)
@@ -438,6 +659,7 @@ class HcRipAuditReport(Poe2Model):
     has_chaos_inoculation: bool = False
     equipped_charms: list[str] = Field(default_factory=list)
     rip_risks: list[HcRipRisk] = Field(default_factory=list)
+    trial_readiness: TrialReadinessReport | None = None
     top_defensive_passives: list[DefensivePassiveRespecOption] = Field(default_factory=list)
     respec_gold_per_point: int = 0
     pinnacle_ready: bool = True
@@ -461,6 +683,20 @@ class SkillGroupDiff(Poe2Model):
     removed_supports: list[str] = Field(default_factory=list)
     level_before: int | None = None
     level_after: int | None = None
+
+
+class SwapSafety(Poe2Model):
+    """Current-level refund quote and target requirements for the selected weapon set."""
+
+    refund_now: GoldRespecEstimate | None
+    refund_passive_ids: list[int]
+    refund_ascendancy_ids: list[int]
+    target_weapon_set: int | None
+    spirit_balance: int | None
+    spirit_reserved: int | None
+    attribute_shortfalls: dict[str, int | None]
+    actions: list[str]
+    source: str = "PoB2 TreeTab + Data/Misc.lua + target calculation"
 
 
 class BuildSlotComparison(Poe2Model):
@@ -494,6 +730,7 @@ class BuildSlotComparison(Poe2Model):
     passive_nodes_added_count: int = 0
     passive_nodes_removed_count: int = 0
     respec_estimate: GoldRespecEstimate
+    swap_safety: SwapSafety
 
 
 class CharacterTimelinePoint(Poe2Model):
@@ -531,6 +768,7 @@ class ItemUpgradeDiff(Poe2Model):
     equipment_slot: str
     candidate_label: str | None = None
     candidate_item_text: str | None = None
+    item_fit: dict[str, Any] | None = None
     price_exalted: float | None = None
 
     full_dps_before: float = 0.0
@@ -552,7 +790,9 @@ class ItemUpgradeDiff(Poe2Model):
     mana_delta: float = 0.0
     spirit_unreserved_delta: int = 0
     spirit_unreserved_after: int | None = None
+    spirit_already_overflowing: bool = False
     breaks_spirit: bool = False
+    breaks_attrs: bool = False
     uncaps_resists: bool = False
     is_brick: bool = False
     phys_max_hit_delta: float = 0.0
@@ -562,6 +802,9 @@ class ItemUpgradeDiff(Poe2Model):
     dps_per_exalted: float | None = None
     ehp_per_exalted: float | None = None
     warnings: list[str] = Field(default_factory=list)
+
+
+ItemEvalReport = ItemUpgradeDiff
 
 
 class StatWeightEntry(Poe2Model):
@@ -578,6 +821,9 @@ class SlotStatWeights(Poe2Model):
     equipment_slot: str
     objective: str = "balanced"
     equipped_physical_dps: float | None = None
+    equipped_elemental_dps: float | None = None
+    equipped_total_dps: float | None = None
+    main_hit_damage_type: str | None = None
     weights: list[StatWeightEntry] = Field(default_factory=list)
     trade2_weighted_filter: dict[str, Any] = Field(default_factory=dict)
 
@@ -655,6 +901,7 @@ class CurrentSupportImpact(Poe2Model):
 
 
 class SupportGemRankingReport(Poe2Model):
+    support_check: dict[str, Any] | None = None
     slot: str = "main"
     group_index: int = 1
     replace_gem_slot: int | None = None
@@ -668,6 +915,7 @@ class SupportGemRankingReport(Poe2Model):
     dewatered: bool = False
     max_tier: int | None = None
     include_lineage: bool = True
+    baseline_verified: bool | None = None
     total_valid: int = 0
     candidates: list[SupportGemCandidate] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -707,8 +955,24 @@ class RadiusJewelRankingReport(Poe2Model):
     candidates: list[RadiusJewelCandidate] = Field(default_factory=list)
 
 
+@with_config(extra="forbid", strict=True, str_strip_whitespace=True)
+class GemEdit(TypedDict):
+    """Use the 1-based skill_groups index and exact gem name. For replacement, supply support."""
+
+    skill_group: Annotated[int, Field(ge=1)]
+    gem: Annotated[str, Field(min_length=1)]
+    op: Literal["set", "add_support", "replace_support", "remove"]
+    level: NotRequired[Annotated[int, Field(ge=1)]]
+    quality: NotRequired[Annotated[int, Field(ge=0, le=99)]]
+    enabled: NotRequired[bool]
+    set1: NotRequired[bool]
+    set2: NotRequired[bool]
+    set3: NotRequired[bool]
+    support: NotRequired[Annotated[str, Field(min_length=1)]]
+
+
 WhatIfPieceKind = Literal[
-    "equipment_slot", "main_skill_group", "edited_item", "passive_tree", "config"
+    "equipment_slot", "main_skill_group", "gem_edits", "edited_item", "passive_tree", "config"
 ]
 
 

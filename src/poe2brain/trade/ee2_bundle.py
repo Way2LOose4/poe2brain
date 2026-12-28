@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,15 +44,20 @@ STAT_KEEP_KEYS = (
 
 
 def _git_head_sha(repo_dir: Path) -> str:
+    import subprocess
+
+    from poe2brain._subprocess import windows_no_window_kwargs
+
     try:
         res = subprocess.run(
             ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
+            **windows_no_window_kwargs(),
         )
         return res.stdout.strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
@@ -90,10 +94,23 @@ def extract_ee2_bundle(
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
-            row = json.loads(raw_line)
-            compact = {k: row[k] for k in STAT_KEEP_KEYS if k in row and row[k] is not None}
-            fout.write(json.dumps(compact, ensure_ascii=False, separators=(",", ":")) + "\n")
-            stat_count += 1
+            record = json.loads(raw_line)
+            # EE2 now splits e.g. local and global attack speed into resolver branches.
+            # Keep every trade ID for identical text so slot-aware resolution still works.
+            by_ref = {}
+            for candidate in record.get("stats", [record]):
+                first = by_ref.setdefault(candidate["ref"], candidate)
+                if first is not candidate:
+                    ids = first["trade"].setdefault("ids", {})
+                    for domain, values in candidate["trade"].get("ids", {}).items():
+                        ids[domain] = list(dict.fromkeys([*ids.get(domain, []), *values]))
+                    for matcher in candidate["matchers"]:
+                        if matcher not in first["matchers"]:
+                            first["matchers"].append(matcher)
+            for row in by_ref.values():
+                compact = {k: row[k] for k in STAT_KEEP_KEYS if k in row and row[k] is not None}
+                fout.write(json.dumps(compact, ensure_ascii=False, separators=(",", ":")) + "\n")
+                stat_count += 1
 
     items_src = en_dir / "items.ndjson"
     items_out = out_dir / "ee2_items.ndjson"
@@ -311,3 +328,10 @@ def get_default_bundle(data_dir: Path = DEFAULT_EE2_DATA_DIR) -> EE2Bundle:
     if _DEFAULT_BUNDLE is None or _DEFAULT_BUNDLE.data_dir != data_dir:
         _DEFAULT_BUNDLE = EE2Bundle.load(data_dir=data_dir)
     return _DEFAULT_BUNDLE
+
+
+def get_default_parse_index(data_dir: Path = DEFAULT_EE2_DATA_DIR) -> Any:
+    """Return the cached SQLite-backed EE2 lookup index for fast item parsing."""
+    from poe2brain.cli._fast_trade import get_ee2_parse_index
+
+    return get_ee2_parse_index(data_dir=str(data_dir))

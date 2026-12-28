@@ -6,16 +6,19 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
-from poe2brain.models.builds import SlotStatWeights
+from poe2brain import models
 from poe2brain.models.items import ItemRarity, ModDomain, ParsedItem
+from poe2brain.trade.clipboard import stat_lookup_text
 from poe2brain.trade.ee2_bundle import EE2Bundle, get_default_bundle
 from poe2brain.trade.item_parser import (
     extract_unrevealed_desecrated_sides,
     resolve_slot_or_category,
     resolve_trade_category,
 )
+from poe2brain.trade.ranking import budget_sort
 
 PLACEHOLDER_MAP: tuple[tuple[tuple[int, ...], ...], ...] = (
     ((),),
@@ -45,7 +48,14 @@ PLACEHOLDER_MAP: tuple[tuple[tuple[int, ...], ...], ...] = (
 NUMBER_TOKEN_RE = re.compile(r"(?<!\d|\))(?P<val>[+-]?\d+(?:\.\d+)?)")
 WORD_TOKEN_RE = re.compile(r"[a-z0-9+]+")
 STAT_ID_RE = re.compile(
-    r"^(?:explicit|implicit|fractured|desecrated|rune|enchant|crafted|sanctum|skill|pseudo)\."
+    r"\A(?:"
+    r"(?:explicit|implicit|fractured|desecrated|rune|enchant|crafted|sanctum|skill)"
+    r"\.stat_[0-9]{1,10}(?:\|[0-9]{1,10})?"
+    r"|(?:explicit|fractured)\.forgemarked\|[0-9]{1,10}"
+    r"|sanctum\.sanctum_effect_[0-9]{1,10}"
+    r"|pseudo\.pseudo_[a-z][a-z0-9_]{0,63}"
+    r"|skill\.(?!stat_|synthetic|placeholder|fake|dummy)[a-z][a-z0-9_]{3,63}"
+    r")\Z"
 )
 DISCRETE_EXACT_MIN_RE = re.compile(
     r"(?:\bLevel of all\b|\badditional Arrows?\b|\badditional Projectiles?\b"
@@ -117,29 +127,74 @@ NATURAL_QUERY_ALIASES: dict[str, list[tuple[str, str]]] = {
     "ms": [("explicit", "#% increased Movement Speed")],
     "move speed": [("explicit", "#% increased Movement Speed")],
     "movement speed": [("explicit", "#% increased Movement Speed")],
+    "移速": [("explicit", "#% increased Movement Speed")],
+    "移动速度": [("explicit", "#% increased Movement Speed")],
     "spirit": [
         ("explicit", "# to Spirit"),
         ("implicit", "# to Spirit"),
     ],
+    "精魂": [
+        ("explicit", "# to Spirit"),
+        ("implicit", "# to Spirit"),
+    ],
     "life": [
-        ("pseudo", "+#% total Maximum Life"),
         ("explicit", "# to maximum Life"),
+        ("pseudo", "+# total maximum Life"),
     ],
     "max life": [
-        ("pseudo", "+#% total Maximum Life"),
         ("explicit", "# to maximum Life"),
+        ("pseudo", "+# total maximum Life"),
     ],
     "maximum life": [
         ("explicit", "# to maximum Life"),
-        ("pseudo", "+#% total Maximum Life"),
+        ("pseudo", "+# total maximum Life"),
     ],
+    "total life": [("pseudo", "+# total maximum Life")],
+    "生命": [
+        ("explicit", "# to maximum Life"),
+        ("pseudo", "+# total maximum Life"),
+    ],
+    "生命上限": [("explicit", "# to maximum Life")],
+    "魔力上限": [("explicit", "# to maximum Mana")],
+    "最大生命": [("explicit", "# to maximum Life")],
     "mana": [
         ("explicit", "# to maximum Mana"),
-        ("pseudo", "+#% total Maximum Mana"),
+        ("pseudo", "+# total maximum Mana"),
+    ],
+    "max mana": [
+        ("explicit", "# to maximum Mana"),
+        ("pseudo", "+# total maximum Mana"),
     ],
     "maximum mana": [("explicit", "# to maximum Mana")],
+    "total mana": [("pseudo", "+# total maximum Mana")],
+    "魔力": [("explicit", "# to maximum Mana")],
     "es": [("explicit", "# to maximum Energy Shield")],
     "energy shield": [("explicit", "# to maximum Energy Shield")],
+    "能量护盾": [("explicit", "# to maximum Energy Shield")],
+    "护盾": [("explicit", "# to maximum Energy Shield")],
+    # Attributes
+    "str": [("explicit", "# to Strength")],
+    "strength": [("explicit", "# to Strength")],
+    "total str": [("pseudo", "+# total to Strength")],
+    "total strength": [("pseudo", "+# total to Strength")],
+    "力量": [("explicit", "# to Strength")],
+    "dex": [("explicit", "# to Dexterity")],
+    "dexterity": [("explicit", "# to Dexterity")],
+    "total dex": [("pseudo", "+# total to Dexterity")],
+    "total dexterity": [("pseudo", "+# total to Dexterity")],
+    "敏捷": [("explicit", "# to Dexterity")],
+    "int": [("explicit", "# to Intelligence")],
+    "intelligence": [("explicit", "# to Intelligence")],
+    "total int": [("pseudo", "+# total to Intelligence")],
+    "total intelligence": [("pseudo", "+# total to Intelligence")],
+    "智慧": [("explicit", "# to Intelligence")],
+    "all attr": [("explicit", "# to all Attributes")],
+    "all attributes": [("explicit", "# to all Attributes")],
+    "total all attributes": [("pseudo", "+# total to all Attributes")],
+    "total attributes": [("pseudo", "+# total to Attributes")],
+    "attributes": [("pseudo", "+# total to Attributes")],
+    "全属性": [("explicit", "# to all Attributes")],
+    # Resistances
     "chaos res": [
         ("pseudo", "+#% total to Chaos Resistance"),
         ("explicit", "+#% to Chaos Resistance"),
@@ -148,38 +203,209 @@ NATURAL_QUERY_ALIASES: dict[str, list[tuple[str, str]]] = {
         ("explicit", "+#% to Chaos Resistance"),
         ("pseudo", "+#% total to Chaos Resistance"),
     ],
+    "total chaos res": [("pseudo", "+#% total to Chaos Resistance")],
+    "混沌抗": [("explicit", "#% to Chaos Resistance")],
+    "混沌抗性": [("explicit", "#% to Chaos Resistance")],
     "fire res": [("explicit", "+#% to Fire Resistance")],
     "fire resistance": [("explicit", "+#% to Fire Resistance")],
+    "total fire res": [("pseudo", "+#% total to Fire Resistance")],
+    "火抗": [("explicit", "#% to Fire Resistance")],
+    "火焰抗性": [("explicit", "#% to Fire Resistance")],
     "cold res": [("explicit", "+#% to Cold Resistance")],
     "cold resistance": [("explicit", "+#% to Cold Resistance")],
+    "total cold res": [("pseudo", "+#% total to Cold Resistance")],
+    "冰抗": [("explicit", "#% to Cold Resistance")],
+    "冰霜抗性": [("explicit", "#% to Cold Resistance")],
     "lightning res": [("explicit", "+#% to Lightning Resistance")],
     "lightning resistance": [("explicit", "+#% to Lightning Resistance")],
+    "total lightning res": [("pseudo", "+#% total to Lightning Resistance")],
+    "电抗": [("explicit", "#% to Lightning Resistance")],
+    "闪电抗性": [("explicit", "#% to Lightning Resistance")],
     "ele res": [("pseudo", "+#% total Elemental Resistance")],
+    "total ele res": [("pseudo", "+#% total Elemental Resistance")],
     "elemental resistance": [
         ("pseudo", "+#% total Elemental Resistance"),
         ("explicit", "+#% to all Elemental Resistances"),
     ],
     "total elemental resistance": [("pseudo", "+#% total Elemental Resistance")],
+    "total resistance": [("pseudo", "+#% total Resistance")],
+    "total res": [("pseudo", "+#% total Resistance")],
+    "total resistances": [("pseudo", "# total Resistances")],
+    "total elemental resistances": [("pseudo", "# total Elemental Resistances")],
     "all elemental resistances": [("explicit", "+#% to all Elemental Resistances")],
     "all res": [
         ("pseudo", "+#% total Elemental Resistance"),
         ("explicit", "+#% to all Elemental Resistances"),
     ],
+    "全抗": [
+        ("pseudo", "+#% total Elemental Resistance"),
+        ("explicit", "+#% to all Elemental Resistances"),
+    ],
+    "元素抗": [("pseudo", "+#% total Elemental Resistance")],
+    "元素抗性": [("pseudo", "+#% total Elemental Resistance")],
+    # Utility / Offense / Caster
     "iir": [("explicit", "#% increased Rarity of Items found")],
     "magic find": [("explicit", "#% increased Rarity of Items found")],
     "rarity": [("explicit", "#% increased Rarity of Items found")],
     "rarity of items found": [("explicit", "#% increased Rarity of Items found")],
+    "物品稀有度": [("explicit", "#% increased Rarity of Items found")],
+    "稀有度": [("explicit", "#% increased Rarity of Items found")],
     "attack speed": [("explicit", "#% increased Attack Speed")],
+    "ias": [("explicit", "#% increased Attack Speed")],
+    "攻速": [("explicit", "#% increased Attack Speed")],
+    "攻击速度": [("explicit", "#% increased Attack Speed")],
     "cast speed": [("explicit", "#% increased Cast Speed")],
+    "施法速度": [("explicit", "#% increased Cast Speed")],
+    "spell damage": [("explicit", "#% increased Spell Damage")],
+    "法术伤害": [("explicit", "#% increased Spell Damage")],
+    "法伤": [("explicit", "#% increased Spell Damage")],
+    "wed": [("explicit", "#% increased Elemental Damage with Attacks")],
+    "ele damage with attacks": [("explicit", "#% increased Elemental Damage with Attacks")],
+    "elemental damage with attacks": [("explicit", "#% increased Elemental Damage with Attacks")],
+    "攻击元素伤害": [("explicit", "#% increased Elemental Damage with Attacks")],
     "spell crit": [("explicit", "#% increased Critical Hit Chance for Spells")],
-    "crit chance": [("explicit", "+#% to Critical Hit Chance")],
-    "crit bonus": [("explicit", "+#% to Critical Damage Bonus")],
-    "crit multi": [("explicit", "+#% to Critical Damage Bonus")],
+    "法术暴击": [("explicit", "#% increased Critical Hit Chance for Spells")],
+    "crit chance": [
+        ("explicit", "#% increased Critical Hit Chance"),
+        ("explicit", "#% to Critical Hit Chance"),
+    ],
+    "crit": [
+        ("explicit", "#% increased Critical Hit Chance"),
+        ("explicit", "#% to Critical Hit Chance"),
+    ],
+    "暴击率": [("explicit", "#% increased Critical Hit Chance")],
+    "crit bonus": [
+        ("explicit", "#% increased Critical Damage Bonus"),
+        ("explicit", "#% to Critical Damage Bonus"),
+    ],
+    "crit multi": [
+        ("explicit", "#% increased Critical Damage Bonus"),
+        ("explicit", "#% to Critical Damage Bonus"),
+    ],
+    "暴伤": [("explicit", "#% increased Critical Damage Bonus")],
+    "爆伤": [("explicit", "#% increased Critical Damage Bonus")],
+    "暴击伤害": [("explicit", "#% increased Critical Damage Bonus")],
+    "accuracy": [("explicit", "# to Accuracy Rating")],
+    "命中": [("explicit", "# to Accuracy Rating")],
+    "mana regen": [("explicit", "#% increased Mana Regeneration Rate")],
+    "魔力回复": [("explicit", "#% increased Mana Regeneration Rate")],
+    "life regen": [("explicit", "Regenerate #% of maximum Life per second")],
+    "生命回复": [("explicit", "Regenerate #% of maximum Life per second")],
+    "life on kill": [("explicit", "Gain # Life per enemy killed")],
+    "mana on kill": [("explicit", "Gain # Mana per enemy killed")],
+    "life leech": [("explicit", "Leeches #% of Physical Damage as Life")],
+    "mana leech": [("explicit", "Leeches #% of Physical Damage as Mana")],
+    "spell skills": [("explicit", "# to Level of all Spell Skills")],
+    "level of all spell skills": [("explicit", "# to Level of all Spell Skills")],
+    "法术技能等级": [("explicit", "# to Level of all Spell Skills")],
+    "法术等级": [("explicit", "# to Level of all Spell Skills")],
+    "lightning spell skills": [("explicit", "# to Level of all Lightning Spell Skills")],
+    "fire spell skills": [("explicit", "# to Level of all Fire Spell Skills")],
+    "cold spell skills": [("explicit", "# to Level of all Cold Spell Skills")],
+    "chaos spell skills": [("explicit", "# to Level of all Chaos Spell Skills")],
+    "physical spell skills": [("explicit", "# to Level of all Physical Spell Skills")],
+    "minion skills": [("explicit", "# to Level of all Minion Skills")],
+    "召唤等级": [("explicit", "# to Level of all Minion Skills")],
+    "projectile skills": [("explicit", "# to Level of all Projectile Skills")],
+    "投射物等级": [("explicit", "# to Level of all Projectile Skills")],
+    "melee skills": [("explicit", "# to Level of all Melee Skills")],
+    "近战等级": [("explicit", "# to Level of all Melee Skills")],
+    "attack skills": [("explicit", "# to Level of all Attack Skills")],
+    "攻击等级": [("explicit", "# to Level of all Attack Skills")],
+    "all skills": [("explicit", "# to Level of all Skills")],
+    "全技能等级": [("explicit", "# to Level of all Skills")],
+    # Crafting & Endgame meta pseudo stats
     "empty prefix": [("pseudo", "# Empty Prefix Modifiers")],
     "empty suffix": [("pseudo", "# Empty Suffix Modifiers")],
     "open prefix": [("pseudo", "# Empty Prefix Modifiers")],
     "open suffix": [("pseudo", "# Empty Suffix Modifiers")],
+    "empty mod": [("pseudo", "# Empty Modifiers")],
+    "open mod": [("pseudo", "# Empty Modifiers")],
+    "空前": [("pseudo", "# Empty Prefix Modifiers")],
+    "空前缀": [("pseudo", "# Empty Prefix Modifiers")],
+    "空后": [("pseudo", "# Empty Suffix Modifiers")],
+    "空后缀": [("pseudo", "# Empty Suffix Modifiers")],
+    "fractured mod": [("pseudo", "# Fractured Modifiers")],
+    "fractured mods": [("pseudo", "# Fractured Modifiers")],
+    "desecrated prefix": [("pseudo", "# Desecrated Prefix Modifiers")],
+    "desecrated suffix": [("pseudo", "# Desecrated Suffix Modifiers")],
+    "desecrated mod": [("pseudo", "# Desecrated Modifiers")],
+    "unrevealed prefix": [("pseudo", "# Unrevealed Prefix Modifiers")],
+    "unrevealed suffix": [("pseudo", "# Unrevealed Suffix Modifiers")],
+    "uses remaining": [("pseudo", "# uses remaining (Tablets)")],
+    "剩余次数": [("pseudo", "# uses remaining (Tablets)")],
 }
+
+_FLAT_DAMAGE_ALIASES: dict[str, str] = {
+    "flat phys": "phys",
+    "flat physical": "phys",
+    "flat physical damage": "phys",
+    "added phys": "phys",
+    "added physical": "phys",
+    "added physical damage": "phys",
+    "phys damage to attacks": "phys_attack",
+    "physical damage to attacks": "phys_attack",
+    "flat phys to attacks": "phys_attack",
+    "flat physical to attacks": "phys_attack",
+    "flat physical damage to attacks": "phys_attack",
+    "物理点伤": "phys",
+    "物点伤": "phys",
+    "flat fire": "fire",
+    "flat fire damage": "fire",
+    "added fire": "fire",
+    "added fire damage": "fire",
+    "fire damage to attacks": "fire_attack",
+    "flat fire to attacks": "fire_attack",
+    "flat fire damage to attacks": "fire_attack",
+    "火点伤": "fire",
+    "火焰点伤": "fire",
+    "flat cold": "cold",
+    "flat cold damage": "cold",
+    "added cold": "cold",
+    "added cold damage": "cold",
+    "cold damage to attacks": "cold_attack",
+    "flat cold to attacks": "cold_attack",
+    "flat cold damage to attacks": "cold_attack",
+    "冰点伤": "cold",
+    "冰霜点伤": "cold",
+    "flat lightning": "lightning",
+    "flat light": "lightning",
+    "flat lightning damage": "lightning",
+    "added lightning": "lightning",
+    "added lightning damage": "lightning",
+    "lightning damage to attacks": "lightning_attack",
+    "flat lightning to attacks": "lightning_attack",
+    "flat lightning damage to attacks": "lightning_attack",
+    "电点伤": "lightning",
+    "闪电点伤": "lightning",
+    "flat chaos": "chaos",
+    "flat chaos damage": "chaos",
+    "added chaos": "chaos",
+    "added chaos damage": "chaos",
+    "chaos damage to attacks": "chaos_attack",
+    "flat chaos to attacks": "chaos_attack",
+    "flat chaos damage to attacks": "chaos_attack",
+    "混沌点伤": "chaos",
+}
+
+_FLAT_DAMAGE_REFS: dict[str, tuple[str, str]] = {
+    # elem -> (attack_ref, local_weapon_ref)
+    "phys": ("Adds # to # Physical Damage to Attacks", "Adds # to # Physical Damage"),
+    "fire": ("Adds # to # Fire damage to Attacks", "Adds # to # Fire Damage"),
+    "cold": ("Adds # to # Cold damage to Attacks", "Adds # to # Cold Damage"),
+    "lightning": ("Adds # to # Lightning damage to Attacks", "Adds # to # Lightning Damage"),
+    "chaos": ("Adds # to # Chaos Damage to Attacks", "Adds # to # Chaos damage"),
+}
+
+_DOMAIN_PREFIX_RE = re.compile(
+    r"^(?P<dom>explicit|implicit|fractured|desecrated|rune|enchant|crafted|sanctum|skill|pseudo)\s*:\s*(?P<rest>.+)$",
+    re.I,
+)
+
+
+def split_trade_stat_id(tid: str) -> tuple[str, int | str | None]:
+    base_id, _, option = tid.partition("|")
+    return base_id, int(option) if option.isdigit() else option or None
 
 
 @dataclass(slots=True)
@@ -372,7 +598,7 @@ def match_mod_line(
 
     ee2_cf, off_cf = _get_casefold_indexes(bundle)
 
-    for cand_str, active_vals in _generate_placeholder_candidates(clean):
+    for cand_str, active_vals in _generate_placeholder_candidates(stat_lookup_text(clean)):
         ee2_hits = bundle.stat_by_match_str.get(cand_str) or ee2_cf.get(cand_str.lower())
         if ee2_hits:
             for stat_obj, matcher in ee2_hits:
@@ -476,9 +702,11 @@ class NaturalStatCandidate:
     score: float
     equipment_filter_key: str | None = None
     ambiguous_local_global: bool = False
+    option_value: int | str | None = None
 
 
-def _tokenize_query(text: str) -> list[str]:
+@lru_cache(maxsize=8192)
+def _tokenize_query(text: str) -> frozenset[str]:
     cleaned = text.lower().replace("%", " ").replace("#", " ")
     cleaned = re.sub(r"\blevel of all\b", "level all", cleaned)
     stops = {
@@ -498,10 +726,60 @@ def _tokenize_query(text: str) -> list[str]:
         "is",
         "are",
         "increased",
-        "added",
     }
-    tokens = [t.lstrip("+") for t in WORD_TOKEN_RE.findall(cleaned)]
-    return [t for t in tokens if t and t not in stops and not t.isdigit()]
+    raw_tokens = [t.lstrip("+") for t in WORD_TOKEN_RE.findall(cleaned)]
+    out: list[str] = []
+    for t in raw_tokens:
+        if not t or t in stops or t.isdigit():
+            continue
+        if t in ("flat", "adds"):
+            out.append("added")
+        else:
+            out.append(t)
+    return frozenset(out)
+
+
+@lru_cache(maxsize=4)
+def _stat_positions(labels: tuple[str | None, ...]) -> dict[str | None, set[int]]:
+    """Index the original order, including option stats that match by substring."""
+    positions: dict[str | None, set[int]] = {}
+    for i, text in enumerate(labels):
+        for token in _tokenize_query(text) if text is not None else (None,):
+            positions.setdefault(token, set()).add(i)
+    return positions
+
+
+def _lookup_ref_trade_ids(
+    bundle: EE2Bundle,
+    ref_str: str,
+    *,
+    preferred_domain: str,
+    explicit_domain: bool = False,
+) -> tuple[str, list[str]]:
+    """Look up official trade IDs for a canonical stat ref across EE2 and official stats."""
+    st_obj = bundle.stat_by_ref.get(ref_str)
+    ids_map = (st_obj.get("trade") or {}).get("ids") or {} if st_obj else {}
+
+    def _get_for_dom(dom: str) -> list[str]:
+        tids = list(ids_map.get(dom) or [])
+        if tids:
+            return tids
+        off_dom = bundle.official_stats_by_domain.get(dom) or {}
+        if ref_str in off_dom:
+            return list(off_dom[ref_str])
+        _, off_cf = _get_casefold_indexes(bundle)
+        return list((off_cf.get(dom) or {}).get(ref_str.lower()) or [])
+
+    if explicit_domain:
+        exact = _get_for_dom(preferred_domain)
+        if exact:
+            return preferred_domain, exact
+
+    for dom_try in (preferred_domain, "explicit", "pseudo", "implicit", "enchant", "rune"):
+        tids = _get_for_dom(dom_try)
+        if tids:
+            return dom_try, tids
+    return preferred_domain, []
 
 
 def resolve_natural_stat(
@@ -514,14 +792,58 @@ def resolve_natural_stat(
 ) -> list[NaturalStatCandidate]:
     """
     Resolve natural-language stat queries (e.g. 'movement speed', 'spirit',
-    '+level of all lightning spell skills') to ranked official `trade2` stat IDs.
+    'flat fire', 'fractured:life', 'anoint Void', '+level of all lightning spell skills')
+    to ranked official `trade2` stat IDs.
     """
     if bundle is None:
         bundle = get_default_bundle()
 
     q_clean = query.strip()
-    if STAT_ID_RE.match(q_clean):
-        dom = q_clean.split(".", 1)[0]
+    explicit_domain_req = False
+    dom_match = _DOMAIN_PREFIX_RE.match(q_clean)
+    if dom_match:
+        domain = dom_match.group("dom").lower()
+        q_clean = dom_match.group("rest").strip()
+        explicit_domain_req = True
+
+    # The EE2 alternate-tree seed references end with the conqueror name.
+    # Use the associated Trade2 option, leaving numeric bounds for the seed.
+    timeless = re.fullmatch(r"(?:timeless(?: conqueror)?|conqueror)\s+(\S+)", q_clean, re.I)
+    if timeless:
+        name = timeless[1].casefold()
+        for stat in bundle.stats:
+            if (
+                stat.get("id") == "local_unique_jewel_alternate_tree_seed"
+                and stat["ref"].rsplit(" ", 1)[-1].casefold() == name
+            ):
+                q_clean = stat["trade"]["ids"]["explicit"][0]
+                break
+        else:
+            return []
+
+    if not q_clean.isascii():
+        from poe2brain.i18n.catalog import get_locale_catalog
+        from poe2brain.i18n.modifiers import canonical_item_modifier
+
+        # Exact Trade2 labels include aggregate filters that have no single
+        # item-mod equivalent. The same label can occur in several domains.
+        ids = {
+            stat_id
+            for labels in get_locale_catalog().trade_stat_labels.values()
+            for stat_id, label in labels.items()
+            if label == q_clean
+        }
+        preferred = {stat_id for stat_id in ids if stat_id.startswith(domain + ".")}
+        if preferred or explicit_domain_req:
+            ids = preferred
+        if len(ids) == 1:
+            q_clean = ids.pop()
+        else:
+            q_clean = canonical_item_modifier(q_clean)
+
+    if STAT_ID_RE.fullmatch(q_clean):
+        base_id, opt_val = split_trade_stat_id(q_clean)
+        dom = base_id.split(".", 1)[0]
         return [
             NaturalStatCandidate(
                 query=query,
@@ -529,26 +851,70 @@ def resolve_natural_stat(
                 domain=dom,
                 trade_ids=[q_clean],
                 score=120.0,
+                option_value=opt_val,
             )
         ]
 
+    if re.match(r"^[a-z]+\.", q_clean):
+        raise ValueError(f"Unknown Trade2 stat ID {q_clean!r}.")
+
     q_norm = re.sub(r"\s+", " ", q_clean.lower()).lstrip("+")
+    q_norm_noval = re.sub(r"^\d+(?:\.\d+)?%?\+?\s+", "", q_norm)
+    if q_norm.startswith("anoint "):
+        q_norm = "allocates " + q_norm[len("anoint ") :].strip()
+        q_clean = "Allocates " + q_clean[len("anoint ") :].strip()
+        if not explicit_domain_req:
+            domain = "explicit" if resolve_slot_or_category(category) == "jewel" else "enchant"
+            explicit_domain_req = True
+    elif q_norm.startswith("涂油"):
+        rest_anoint = q_clean[2:].strip()
+        if rest_anoint:
+            q_norm = "allocates " + rest_anoint.lower()
+            q_clean = "Allocates " + rest_anoint
+            if not explicit_domain_req:
+                domain = "explicit" if resolve_slot_or_category(category) == "jewel" else "enchant"
+                explicit_domain_req = True
+    elif q_norm.startswith("allocates ") and not explicit_domain_req:
+        domain = "explicit" if resolve_slot_or_category(category) == "jewel" else "enchant"
+        explicit_domain_req = True
+
     results: list[NaturalStatCandidate] = []
     seen_key: set[tuple[str, tuple[str, ...]]] = set()
 
     trade_cat = resolve_slot_or_category(category)
+    is_weapon_cat = bool(trade_cat and trade_cat.startswith("weapon"))
+
     equipment_props = {
         "total energy shield": "es",
+        "total es": "es",
         "total armour": "ar",
+        "total armor": "ar",
+        "total ar": "ar",
         "total evasion": "ev",
+        "total ev": "ev",
         "total evasion rating": "ev",
         "physical dps": "pdps",
+        "pdps": "pdps",
+        "elemental dps": "edps",
+        "edps": "edps",
         "total dps": "dps",
+        "dps": "dps",
+        "attacks per second": "aps",
+        "aps": "aps",
+        "block": "block",
+        "block chance": "block",
+        "runic ward": "ward",
+        "ward": "ward",
+        "reload time": "reload_time",
     }
     prop = (
         "spirit"
-        if q_norm == "spirit" and trade_cat == "weapon.sceptre"
-        else equipment_props.get(q_norm)
+        if (
+            q_norm in ("spirit", "精魂")
+            and trade_cat == "weapon.sceptre"
+            and not explicit_domain_req
+        )
+        else (equipment_props.get(q_norm) if not explicit_domain_req else None)
     )
     if prop:
         return [
@@ -561,7 +927,41 @@ def resolve_natural_stat(
                 equipment_filter_key=prop,
             )
         ]
-    if q_norm == "spirit" and trade_cat is not None:
+
+    # Slot-aware flat damage resolution (weapon local vs non-weapon "to Attacks")
+    flat_spec = _FLAT_DAMAGE_ALIASES.get(q_norm) or _FLAT_DAMAGE_ALIASES.get(q_norm_noval)
+    if flat_spec:
+        force_attack = flat_spec.endswith("_attack")
+        elem_key = flat_spec.removesuffix("_attack")
+        attack_ref, weapon_ref = _FLAT_DAMAGE_REFS[elem_key]
+        ordered_refs = (
+            [weapon_ref, attack_ref]
+            if (is_weapon_cat and not force_attack)
+            else [attack_ref, weapon_ref]
+        )
+        for idx_f, ref_str in enumerate(ordered_refs):
+            use_dom, tids = _lookup_ref_trade_ids(
+                bundle,
+                ref_str,
+                preferred_domain=domain,
+                explicit_domain=explicit_domain_req,
+            )
+            if tids:
+                k = (use_dom, tuple(tids))
+                if k not in seen_key:
+                    seen_key.add(k)
+                    results.append(
+                        NaturalStatCandidate(
+                            query=query,
+                            ref=ref_str,
+                            domain=use_dom,
+                            trade_ids=tids,
+                            score=round(109.5 - idx_f * 1.5, 2),
+                            ambiguous_local_global=len(tids) > 1,
+                        )
+                    )
+
+    if q_norm in ("spirit", "精魂") and trade_cat is not None and not explicit_domain_req:
         sp_obj = bundle.stat_by_ref.get("# to Spirit")
         sp_ids_map = (sp_obj.get("trade") or {}).get("ids") or {} if sp_obj else {}
         combined_sp_ids: list[str] = []
@@ -583,14 +983,15 @@ def resolve_natural_stat(
                 )
             )
 
-    alias_targets = NATURAL_QUERY_ALIASES.get(q_norm, [])
+    alias_targets = NATURAL_QUERY_ALIASES.get(q_norm) or NATURAL_QUERY_ALIASES.get(q_norm_noval, [])
     for idx_a, (pref_dom, ref_str) in enumerate(alias_targets):
-        st_obj = bundle.stat_by_ref.get(ref_str)
-        if not st_obj:
-            continue
-        ids_map = (st_obj.get("trade") or {}).get("ids") or {}
-        use_dom = pref_dom if pref_dom in ids_map else domain
-        tids = ids_map.get(use_dom) or ids_map.get("explicit") or ids_map.get("pseudo") or []
+        target_dom = domain if explicit_domain_req else pref_dom
+        use_dom, tids = _lookup_ref_trade_ids(
+            bundle,
+            ref_str,
+            preferred_domain=target_dom,
+            explicit_domain=explicit_domain_req,
+        )
         if tids:
             k = (use_dom, tuple(tids))
             if k not in seen_key:
@@ -598,7 +999,7 @@ def resolve_natural_stat(
                 results.append(
                     NaturalStatCandidate(
                         query=query,
-                        ref=st_obj["ref"],
+                        ref=ref_str,
                         domain=use_dom,
                         trade_ids=list(tids),
                         score=round(108.0 - idx_a * 0.5, 2),
@@ -606,8 +1007,8 @@ def resolve_natural_stat(
                     )
                 )
 
-    direct = match_mod_line(query, domain=domain, bundle=bundle)
-    if direct:
+    direct = match_mod_line(q_clean, domain=domain, bundle=bundle)
+    if direct and (not explicit_domain_req or direct.domain == domain):
         k = (direct.domain, tuple(direct.trade_ids))
         if k not in seen_key:
             seen_key.add(k)
@@ -620,22 +1021,42 @@ def resolve_natural_stat(
                     trade_ids=list(direct.trade_ids),
                     score=109.0,
                     ambiguous_local_global=direct.ambiguous_local_global,
+                    option_value=direct.option_value,
                 ),
             )
 
-    q_tokens = _tokenize_query(query)
-    if not q_tokens:
+    q_set = _tokenize_query(q_clean)
+    if not q_set:
         return results[:limit]
-    q_set = set(q_tokens)
 
     scored: list[NaturalStatCandidate] = []
-    want_pseudo = "total" in q_set or "empty" in q_set or "open" in q_set
+    want_pseudo = (
+        (explicit_domain_req and domain == "pseudo")
+        or "total" in q_set
+        or "empty" in q_set
+        or "open" in q_set
+    )
 
-    for st_obj in bundle.stats:
+    # Keep all options and every reference with at least one token in common.
+    # Stable bundle order decides tied scores and the first occurrence of an ID.
+    refs = tuple(
+        None if (st.get("trade") or {}).get("option") or st["ref"] == "Allocates #" else st["ref"]
+        for st in bundle.stats
+    )
+    positions = _stat_positions(refs)
+    candidates = set(positions.get(None, ()))
+    for word in q_set:
+        candidates.update(positions.get(word, ()))
+    for i in sorted(candidates):
+        st_obj = bundle.stats[i]
         ids_map = (st_obj.get("trade") or {}).get("ids") or {}
         if not ids_map:
             continue
-        if want_pseudo and "pseudo" in ids_map:
+        if explicit_domain_req:
+            if domain not in ids_map or not ids_map[domain]:
+                continue
+            cand_dom = domain
+        elif want_pseudo and "pseudo" in ids_map:
             cand_dom = "pseudo"
         elif domain in ids_map:
             cand_dom = domain
@@ -653,10 +1074,42 @@ def resolve_natural_stat(
             continue
 
         ref_text = st_obj["ref"]
-        cand_tokens = _tokenize_query(ref_text)
-        if not cand_tokens:
+        if refs[i] is None:
+            for m in st_obj.get("matchers", []):
+                m_str = m.get("string", "")
+                if not m_str:
+                    continue
+                m_low = m_str.lower()
+                opt_score = 0.0
+                if q_norm == m_low:
+                    opt_score = 109.5
+                elif q_norm in m_low and len(q_norm) >= 4:
+                    opt_score = 92.0 + 6.0 * (len(q_norm) / len(m_low))
+                elif len(q_set) >= 2:
+                    m_tokens = _tokenize_query(m_str)
+                    if q_set <= m_tokens:
+                        opt_score = 62.0 + 18.0 * (len(q_set) / len(m_tokens))
+                if opt_score <= 0.0:
+                    continue
+                opt_v = m.get("value")
+                opt_ids = [f"{tid}|{opt_v}" if opt_v is not None else tid for tid in tids]
+                k = (cand_dom, tuple(opt_ids))
+                if k not in seen_key:
+                    seen_key.add(k)
+                    scored.append(
+                        NaturalStatCandidate(
+                            query=query,
+                            ref=m_str,
+                            domain=cand_dom,
+                            trade_ids=opt_ids,
+                            score=round(opt_score, 2),
+                            ambiguous_local_global=len(opt_ids) > 1,
+                            option_value=opt_v,
+                        )
+                    )
             continue
-        cand_set = set(cand_tokens)
+
+        cand_set = _tokenize_query(ref_text)
         overlap = len(q_set & cand_set)
         if overlap == 0:
             continue
@@ -671,27 +1124,13 @@ def resolve_natural_stat(
             score += 8.0
         if cand_dom == domain or (want_pseudo and cand_dom == "pseudo"):
             score += 4.0
-
-        if (st_obj.get("trade") or {}).get("option") or ref_text == "Allocates #":
-            for m in st_obj.get("matchers", []):
-                m_str = m.get("string", "")
-                if q_norm == m_str.lower():
-                    opt_v = m.get("value")
-                    opt_ids = [f"{tid}|{opt_v}" if opt_v is not None else tid for tid in tids]
-                    k = (cand_dom, tuple(opt_ids))
-                    if k not in seen_key:
-                        seen_key.add(k)
-                        scored.append(
-                            NaturalStatCandidate(
-                                query=query,
-                                ref=m_str,
-                                domain=cand_dom,
-                                trade_ids=opt_ids,
-                                score=98.0,
-                                ambiguous_local_global=len(opt_ids) > 1,
-                            )
-                        )
-            continue
+        # Slight slot bias for weapon local vs non-weapon attack flat mods
+        if "added" in q_set and "damage" in q_set:
+            has_to_attacks = "to attacks" in ref_text.lower()
+            if is_weapon_cat and not has_to_attacks:
+                score += 5.0
+            elif not is_weapon_cat and has_to_attacks:
+                score += 5.0
 
         k = (cand_dom, tuple(tids))
         if k not in seen_key:
@@ -707,9 +1146,17 @@ def resolve_natural_stat(
                 )
             )
 
-    if len(scored) < limit:
-        for o_dom, o_id, o_text in bundle.official_stats_flat:
-            if domain != "any" and o_dom not in (
+    if len(scored) < limit or explicit_domain_req:
+        official = bundle.official_stats_flat
+        positions = _stat_positions(tuple(text for _, _, text in official))
+        # Official labels require every query word.
+        hits = set.intersection(*(positions.get(word, set()) for word in q_set))
+        for i in sorted(hits):
+            o_dom, o_id, o_text = official[i]
+            if explicit_domain_req:
+                if o_dom != domain:
+                    continue
+            elif domain != "any" and o_dom not in (
                 domain,
                 "explicit",
                 "pseudo",
@@ -718,28 +1165,22 @@ def resolve_natural_stat(
                 "enchant",
             ):
                 continue
-            cand_tokens = _tokenize_query(o_text)
-            if not cand_tokens:
-                continue
-            cand_set = set(cand_tokens)
-            overlap = len(q_set & cand_set)
-            if overlap == len(q_set):
-                precision = overlap / len(cand_set)
-                score = 60.0 + precision * 28.0 + (3.0 if o_dom == domain else 0.0)
-                all_ids = bundle.official_stats_by_domain[o_dom].get(o_text, [o_id])
-                k = (o_dom, tuple(all_ids))
-                if k not in seen_key:
-                    seen_key.add(k)
-                    scored.append(
-                        NaturalStatCandidate(
-                            query=query,
-                            ref=o_text,
-                            domain=o_dom,
-                            trade_ids=list(all_ids),
-                            score=round(score, 2),
-                            ambiguous_local_global=len(all_ids) > 1,
-                        )
+            precision = len(q_set) / len(_tokenize_query(o_text))
+            score = 60.0 + precision * 28.0 + (3.0 if o_dom == domain else 0.0)
+            all_ids = bundle.official_stats_by_domain[o_dom].get(o_text, [o_id])
+            k = (o_dom, tuple(all_ids))
+            if k not in seen_key:
+                seen_key.add(k)
+                scored.append(
+                    NaturalStatCandidate(
+                        query=query,
+                        ref=o_text,
+                        domain=o_dom,
+                        trade_ids=list(all_ids),
+                        score=round(score, 2),
+                        ambiguous_local_global=len(all_ids) > 1,
                     )
+                )
 
     combined = results + scored
     combined.sort(key=lambda c: c.score, reverse=True)
@@ -782,6 +1223,14 @@ def _build_item_query_skeleton(
         "stats": [{"type": "and", "filters": and_filters}],
     }
 
+    def _set_corruption() -> None:
+        if item.twice_corrupted:
+            _set_filter("misc_filters", "twice_corrupted", {"option": "true"})
+        else:
+            _set_filter(
+                "misc_filters", "corrupted", {"option": "true" if item.corrupted else "false"}
+            )
+
     explicit_like_count = sum(
         1
         for m in item.mods
@@ -795,12 +1244,7 @@ def _build_item_query_skeleton(
             query["type"] = item.base_type
         is_foil = "Foil Unique" in item.raw_text
         _set_filter("type_filters", "rarity", {"option": "uniquefoil" if is_foil else "unique"})
-        if item.twice_corrupted:
-            _set_filter("misc_filters", "twice_corrupted", {"option": "true"})
-        elif item.corrupted:
-            _set_filter("misc_filters", "corrupted", {"option": "true"})
-        else:
-            _set_filter("misc_filters", "corrupted", {"option": "false"})
+        _set_corruption()
     elif item.rarity == ItemRarity.GEM:
         if item.name or item.base_type:
             query["type"] = item.name or item.base_type
@@ -812,12 +1256,7 @@ def _build_item_query_skeleton(
             _set_filter("type_filters", "quality", {"min": item.quality})
         if item.gem_sockets is not None and item.gem_sockets >= 2:
             _set_filter("misc_filters", "gem_sockets", {"min": item.gem_sockets})
-        if item.twice_corrupted:
-            _set_filter("misc_filters", "twice_corrupted", {"option": "true"})
-        else:
-            _set_filter(
-                "misc_filters", "corrupted", {"option": "true" if item.corrupted else "false"}
-            )
+        _set_corruption()
     elif item.rarity == ItemRarity.CURRENCY:
         if item.base_type:
             query["type"] = item.base_type
@@ -832,12 +1271,15 @@ def _build_item_query_skeleton(
             _set_filter("type_filters", "category", {"option": trade_category})
         if (
             not trade_category
+            or item.rarity == ItemRarity.NORMAL
             or not item.identified
             or trade_category in ("map.tablet", "map.barya", "map.ultimatum", "map.bosskey")
         ) and item.base_type:
             query["type"] = _normalize_trade2_base_type(item.base_type, trade_category)
 
-        if not item.identified:
+        if item.rarity == ItemRarity.NORMAL or not item.identified:
+            if item.rarity == ItemRarity.NORMAL and item.quality:
+                _set_filter("type_filters", "quality", {"min": item.quality})
             if item.rarity in (
                 ItemRarity.NORMAL,
                 ItemRarity.MAGIC,
@@ -868,12 +1310,7 @@ def _build_item_query_skeleton(
         if item.unidentified_tier:
             _set_filter("misc_filters", "unidentified_tier", {"min": item.unidentified_tier})
     if item.rarity in (ItemRarity.NORMAL, ItemRarity.MAGIC, ItemRarity.RARE):
-        if item.twice_corrupted:
-            _set_filter("misc_filters", "twice_corrupted", {"option": "true"})
-        elif item.corrupted:
-            _set_filter("misc_filters", "corrupted", {"option": "true"})
-        else:
-            _set_filter("misc_filters", "corrupted", {"option": "false"})
+        _set_corruption()
         if not item.mirrored:
             _set_filter("misc_filters", "mirrored", {"option": "false"})
     if item.sanctified:
@@ -985,6 +1422,7 @@ def build_item_trade_query(
     if bundle is None:
         bundle = get_default_bundle()
 
+    validate_trade_budget(max_price_exalted)
     fuzzy_pct = max(0.0, (1.0 - roll_tolerance) * 100.0)
     query, and_filters, filters_block, trade_category, explicit_like_count = (
         _build_item_query_skeleton(
@@ -1015,7 +1453,7 @@ def build_item_trade_query(
     if filters_block:
         query["filters"] = filters_block
 
-    return {"query": query, "sort": {"price": "asc"}}
+    return {"query": query, "sort": budget_sort(query, category=trade_category, bundle=bundle)}
 
 
 def cap_unauth_stat_groups(
@@ -1114,7 +1552,7 @@ def build_natural_trade_query(
     base_type: str | None = None,
     unique_name: str | None = None,
     stat_constraints: Sequence[Any] | Mapping[str, Any] | None = None,
-    weighted_stats: SlotStatWeights
+    weighted_stats: models.SlotStatWeights
     | Mapping[str, float]
     | Sequence[tuple[str, float]]
     | None = None,
@@ -1175,18 +1613,16 @@ def build_natural_trade_query(
                 _set_filter("equipment_filters", "spirit", {"min": min_spirit_prop})
     elif min_spirit_prop == 0 and trade_cat in (None, "weapon.sceptre"):
         _set_filter("equipment_filters", "spirit", {"min": 0})
-    if min_rune_sockets is not None:
-        _set_filter("equipment_filters", "rune_sockets", {"min": min_rune_sockets})
-    if min_pdps is not None:
-        _set_filter("equipment_filters", "pdps", {"min": min_pdps})
-    if min_dps is not None:
-        _set_filter("equipment_filters", "dps", {"min": min_dps})
-    if min_es is not None:
-        _set_filter("equipment_filters", "es", {"min": min_es})
-    if min_ev is not None:
-        _set_filter("equipment_filters", "ev", {"min": min_ev})
-    if min_ar is not None:
-        _set_filter("equipment_filters", "ar", {"min": min_ar})
+    for key, minimum in (
+        ("rune_sockets", min_rune_sockets),
+        ("pdps", min_pdps),
+        ("dps", min_dps),
+        ("es", min_es),
+        ("ev", min_ev),
+        ("ar", min_ar),
+    ):
+        if minimum is not None:
+            _set_filter("equipment_filters", key, {"min": minimum})
     if corrupted is not None:
         _set_filter("misc_filters", "corrupted", {"option": "true" if corrupted else "false"})
     if max_price_exalted is not None:
@@ -1211,6 +1647,7 @@ def build_natural_trade_query(
             ref=best.ref,
             domain=best.domain,
             trade_ids=best.trade_ids,
+            option_value=best.option_value,
             ambiguous_local_global=best.ambiguous_local_global,
         )
         built = ms.to_trade_stat_group(min_override=min_v, max_override=max_v)
@@ -1221,7 +1658,7 @@ def build_natural_trade_query(
 
     if weighted_stats is not None:
         raw_weights: list[tuple[str, float]] = []
-        if isinstance(weighted_stats, SlotStatWeights):
+        if isinstance(weighted_stats, models.SlotStatWeights):
             for w_ent in weighted_stats.weights:
                 raw_weights.append((w_ent.stat_id or w_ent.stat_label, w_ent.weight))
         elif isinstance(weighted_stats, Mapping):
@@ -1255,6 +1692,14 @@ def build_natural_trade_query(
     stats_list.append({"type": "and", "filters": and_filters})
     stats_list.extend(extra_groups)
 
+    # Keep options distinct during grouping, then emit Trade2's separate value.option.
+    for group in stats_list:
+        for entry in group["filters"]:
+            base_id, option = split_trade_stat_id(entry["id"])
+            if option is not None:
+                entry["id"] = base_id
+                entry.setdefault("value", {})["option"] = option
+
     query: dict[str, Any] = {
         "status": {"option": status},
         "stats": stats_list,
@@ -1266,5 +1711,5 @@ def build_natural_trade_query(
     if filters_block:
         query["filters"] = filters_block
 
-    sort_spec = {"statgroup.0": "desc"} if weight_filters else {"price": "asc"}
+    sort_spec = {"statgroup.0": "desc"} if weight_filters else budget_sort(query, bundle=bundle)
     return {"query": query, "sort": sort_spec}

@@ -6,17 +6,9 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from rich.table import Table
 
 from poe2brain.cli.common import JsonOpt, _run_cli, console
 from poe2brain.config import DEFAULT_LEAGUE
-from poe2brain.mcp_server import (
-    execute_filter_generate,
-    execute_filter_heal,
-    execute_filter_presets,
-    execute_filter_restyle,
-    execute_filter_validate,
-)
 
 filter_app = typer.Typer(
     help="Start with 'restyle semi_strict' for a NeverSink-based filter (base-only by default).",
@@ -26,6 +18,37 @@ filter_app = typer.Typer(
 
 def _render_filter_compile_summary(data: dict[str, Any], label: str) -> None:
     val = data["validation"]
+    if slot := data.get("pob_slot"):
+        status = {
+            "saved": "saved",
+            "kept_existing": "kept the existing build",
+            "not_saved": f"could not save the build ({slot.get('reason')})",
+        }[slot["status"]]
+        console.print(f"PoB2 slot {slot['name']} · {status}", markup=False)
+    if "price_summary" in data:
+        prices = data["price_summary"]
+        limits = prices["thresholds_ex"]
+        shared = prices["multi_unique_ambiguous"]
+        sound = data["sound_pack_id"] or "内置音效"
+        console.print(f"中文极严过滤器 · {data['filter_name']} · {sound}", markup=False)
+        if data["prices_as_of"]:
+            console.print(
+                f"国际服参考价 · {data['price_league']} · {data['prices_as_of']}", markup=False
+            )
+        else:
+            console.print("缺少行情时间，未报价的通货与暗金会保留。")
+        console.print(
+            f"通货低于 {limits['min_currency']:g} Ex 隐藏 {prices['currency'].get('hide', 0)} 种，"
+            f"单一暗金低于 {limits['min_unique']:g} Ex 隐藏 {prices['unique'].get('hide', 0)} 种。"
+        )
+        console.print(f"保留 {sum(shared.values())} 种共享暗金底材，拾取鉴定后再估价。")
+        console.print(
+            f"校验完成，共 {val['total_blocks']} 条规则，"
+            f"{val['error_count']} 个错误，{val['warning_count']} 个警告。"
+        )
+        if data.get("filter_path"):
+            console.print(f"已写入 {data['filter_path']}", markup=False)
+        return
     console.print(
         f"[bold cyan]{label}[/bold cyan] — [bold]{data['filter_name']}[/bold] "
         f"(strictness={data['strictness']} | theme={data['theme_id']} | "
@@ -37,7 +60,8 @@ def _render_filter_compile_summary(data: dict[str, Any], label: str) -> None:
         f"{val['warning_count']} warnings)"
     )
     if data.get("game_realm") == "cn":
-        console.print(f"  国服过滤器分级来源: {data['price_source']}")
+        source = data.get("price_source") or "国际服市场价格（国服无公开价格源）"
+        console.print(f"  国服过滤器分级来源: {source}")
     if data.get("healed_basetypes"):
         console.print(f"  Healed    : {', '.join(data['healed_basetypes'])}")
     if data.get("filter_path"):
@@ -52,9 +76,16 @@ def _render_filter_compile_summary(data: dict[str, Any], label: str) -> None:
 
 @filter_app.command("presets")
 def filter_presets_cmd(json_output: JsonOpt = False) -> None:
-    """List PoE2 0.5.5 visual theme presets, strictness tiers, soundpack styles, and filter dir."""
+    """List PoE2 visual theme presets, strictness tiers, soundpack styles, and filter dir."""
+
+    def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_presets
+
+        return execute_filter_presets()
 
     def _render(data: dict[str, Any]) -> None:
+        from rich.table import Table
+
         console.print(
             f"[bold cyan]PoE2 {data['patch']} Filter Studio Presets[/bold cyan] "
             f"{data.get('install_hint') or data['detected_poe2_filter_dir']}"
@@ -79,19 +110,38 @@ def filter_presets_cmd(json_output: JsonOpt = False) -> None:
         for s in data["sound_styles"]:
             s_table.add_row(s["id"], s["description"])
         console.print(s_table)
+        console.print("Generator presets", ", ".join(data["generator_presets"]))
 
-    _run_cli(json_output, execute_filter_presets, _render)
+    _run_cli(json_output, _compute, _render)
 
 
 @filter_app.command("generate")
 def filter_generate_cmd(
     strictness: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--strictness",
             help="Strictness: soft, regular, semi_strict, strict, very_strict, uber_strict.",
         ),
-    ] = "semi_strict",
+    ] = None,
+    preset: Annotated[
+        str | None,
+        typer.Option("--preset", help="cn-very-strict (alias --strictness very-strict)."),
+    ] = None,
+    min_currency_ex: Annotated[
+        float | None, typer.Option("--min-currency-ex", min=0, help="Minimum Ex per currency unit.")
+    ] = None,
+    min_unique_ex: Annotated[
+        float | None,
+        typer.Option("--min-unique-ex", min=0, help="Minimum Ex for single-unique bases."),
+    ] = None,
+    sound_mode: Annotated[
+        str, typer.Option("--sound-mode", help="native | neversink-custom")
+    ] = "native",
+    offline_snapshot: Annotated[
+        Path | None,
+        typer.Option("--offline-snapshot", help="Read a league market snapshot from JSON."),
+    ] = None,
     theme: Annotated[
         str | None,
         typer.Option(
@@ -165,8 +215,36 @@ def filter_generate_cmd(
         str | None,
         typer.Option("--slots", help="Comma-separated persisted PoB2 slots for co-op party union."),
     ] = None,
+    highlight_base: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--highlight-base",
+            help="Repeatable Base[:ilvl] to highlight (e.g. 'Zealot Bow:82', 'Prismatic Ring:82').",
+        ),
+    ] = None,
+    hide_class: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--hide-class",
+            help="Repeatable PoE2 item class to hide for non-uniques (e.g. 'One Hand Maces').",
+        ),
+    ] = None,
+    min_gem_level: Annotated[
+        int | None,
+        typer.Option(
+            "--min-gem-level",
+            help="Show Uncut Skill/Spirit/Support Gems >= N and hide < N.",
+        ),
+    ] = None,
+    chancing_base: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--chancing-base",
+            help="Repeatable Normal rarity chancing base to highlight (e.g. 'Heavy Belt').",
+        ),
+    ] = None,
     out_path: Annotated[
-        Path | None, typer.Option("--out", "-o", help="Output .filter file path.")
+        Path | None, typer.Option("--out", "--output", "-o", help="Output .filter file path.")
     ] = None,
     sound_dir: Annotated[
         Path | None, typer.Option("--sound-dir", help="Output root directory for custom soundpack.")
@@ -187,15 +265,30 @@ def filter_generate_cmd(
     ] = None,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     offline: Annotated[
-        bool, typer.Option("--offline", help="Use offline Patch 0.5.5 currency/unique baselines.")
+        bool, typer.Option("--offline", help="Use offline currency/unique baselines.")
+    ] = False,
+    include_text: Annotated[
+        bool,
+        typer.Option(
+            "--include-text",
+            help="Include inline filter_text in JSON output even when --out is set.",
+        ),
     ] = False,
     json_output: JsonOpt = False,
+    bypass_cache: Annotated[bool, typer.Option("--no-cache")] = False,
 ) -> None:
-    """Generate a native filter from scratch. For a new filter, start with restyle."""
+    """Generate a native filter. Use --preset cn-very-strict for Chinese live-price tiers."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_generate
+
         return execute_filter_generate(
             strictness=strictness,
+            preset=preset,
+            min_currency_ex=min_currency_ex,
+            min_unique_ex=min_unique_ex,
+            sound_mode=sound_mode,
+            offline_snapshot=offline_snapshot,
             theme=theme,
             look=look,
             cvd_safe=cvd_safe,
@@ -208,6 +301,10 @@ def filter_generate_cmd(
             pob=pob,
             slot=slot,
             slots=slots,
+            highlight_bases=highlight_base,
+            hide_classes=hide_class,
+            min_gem_level=min_gem_level,
+            chancing_bases=chancing_base,
             out_path=out_path,
             sound_dir=sound_dir,
             preview_html=preview_html,
@@ -216,12 +313,15 @@ def filter_generate_cmd(
             filter_name=filter_name,
             league=league,
             offline=offline,
+            bypass_cache=bypass_cache,
+            include_text=include_text,
         )
 
     _run_cli(
         json_output,
         _compute,
         lambda d: _render_filter_compile_summary(d, "Compiled PoE2 Filter"),
+        suppress_update_notice=offline_snapshot is not None,
     )
 
 
@@ -285,7 +385,10 @@ def filter_restyle_cmd(
     ] = None,
     pob: Annotated[
         str | None,
-        typer.Option("--pob", help="Optional PoB2 code/URL/file for build override injection."),
+        typer.Option(
+            "--pob",
+            help="PoB2 code, URL, file or archetype:poison_pathfinder.",
+        ),
     ] = None,
     slot: Annotated[
         str | None,
@@ -294,6 +397,34 @@ def filter_restyle_cmd(
     slots: Annotated[
         str | None,
         typer.Option("--slots", help="Comma-separated persisted PoB2 slots for co-op party union."),
+    ] = None,
+    highlight_base: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--highlight-base",
+            help="Repeatable Base[:ilvl] to highlight (e.g. 'Zealot Bow:82', 'Prismatic Ring:82').",
+        ),
+    ] = None,
+    hide_class: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--hide-class",
+            help="Repeatable PoE2 item class to hide for non-uniques (e.g. 'One Hand Maces').",
+        ),
+    ] = None,
+    min_gem_level: Annotated[
+        int | None,
+        typer.Option(
+            "--min-gem-level",
+            help="Show Uncut Skill/Spirit/Support Gems >= N and hide < N.",
+        ),
+    ] = None,
+    chancing_base: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--chancing-base",
+            help="Repeatable Normal rarity chancing base to highlight (e.g. 'Heavy Belt').",
+        ),
     ] = None,
     out_path: Annotated[
         Path | None, typer.Option("--out", "-o", help="Output .filter file path.")
@@ -317,7 +448,7 @@ def filter_restyle_cmd(
     ] = None,
     league: Annotated[str, typer.Option("--league", help="PoE2 league name.")] = DEFAULT_LEAGUE,
     offline: Annotated[
-        bool, typer.Option("--offline", help="Use offline Patch 0.5.5 economy baselines.")
+        bool, typer.Option("--offline", help="Use offline economy baselines.")
     ] = False,
     json_output: JsonOpt = False,
     base_only: Annotated[
@@ -326,7 +457,7 @@ def filter_restyle_cmd(
             "--base-only/--no-base-only",
             help=(
                 "Keep the base's priorities and appearance (default). "
-                "Use --no-base-only to inject 0.5.5 economy/override blocks."
+                "Use --no-base-only to inject economy/override blocks."
             ),
         ),
     ] = True,
@@ -337,10 +468,19 @@ def filter_restyle_cmd(
             help="Allow overwriting the source .filter file in place (refused by default).",
         ),
     ] = False,
+    include_text: Annotated[
+        bool,
+        typer.Option(
+            "--include-text",
+            help="Include inline filter_text in JSON output even when --out is set.",
+        ),
+    ] = False,
 ) -> None:
     """Branch from NeverSink or a local .filter (base-only by default; safe non-overwrite)."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_restyle
+
         return execute_filter_restyle(
             source=source,
             base_only=base_only,
@@ -357,6 +497,10 @@ def filter_restyle_cmd(
             pob=pob,
             slot=slot,
             slots=slots,
+            highlight_bases=highlight_base,
+            hide_classes=hide_class,
+            min_gem_level=min_gem_level,
+            chancing_bases=chancing_base,
             out_path=out_path,
             sound_dir=sound_dir,
             preview_html=preview_html,
@@ -365,6 +509,7 @@ def filter_restyle_cmd(
             filter_name=filter_name,
             league=league,
             offline=offline,
+            include_text=include_text,
         )
 
     _run_cli(
@@ -385,9 +530,11 @@ def filter_validate_cmd(
     ] = None,
     json_output: JsonOpt = False,
 ) -> None:
-    """Validate a PoE2 0.5.5 .filter file or text against live BaseTypes, Classes, and grammar."""
+    """Validate a PoE2 .filter file or text against live BaseTypes, Classes, and grammar."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_validate
+
         return execute_filter_validate(
             filter_file_or_text=filter_file_or_text,
             sound_dir=sound_dir,
@@ -424,15 +571,25 @@ def filter_heal_cmd(
         Path | None,
         typer.Option("--sound-dir", help="Optional directory to verify CustomAlertSound files."),
     ] = None,
+    include_text: Annotated[
+        bool,
+        typer.Option(
+            "--include-text",
+            help="Include inline healed_text in JSON output even when --out is set.",
+        ),
+    ] = False,
     json_output: JsonOpt = False,
 ) -> None:
-    """Filter Doctor: auto-heal broken PoE1 / PoE2 0.1 .filter syntax, classes, & BaseTypes."""
+    """Filter Doctor: auto-heal broken PoE1/0.1 .filter syntax, classes, & BaseTypes."""
 
     def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_heal
+
         return execute_filter_heal(
             filter_file_or_text=filter_file_or_text,
             out_path=out_path,
             sound_dir=sound_dir,
+            include_text=include_text,
         )
 
     def _render(data: dict[str, Any]) -> None:
@@ -451,5 +608,164 @@ def filter_heal_cmd(
             console.print(f"  • {fx}")
         if data.get("out_path"):
             console.print(f"  Wrote healed filter -> {data['out_path']}")
+
+    _run_cli(json_output, _compute, _render)
+
+
+def _format_sim_style_summary(entry: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if entry.get("font_size") is not None:
+        parts.append(f"font={entry['font_size']}")
+    beam = entry.get("beam")
+    if isinstance(beam, dict):
+        parts.append(f"beam={beam['color']}{'(Temp)' if beam.get('temp') else ''}")
+    icon = entry.get("minimap_icon")
+    if isinstance(icon, dict):
+        parts.append(f"icon={icon['size']}:{icon['color']}:{icon['shape']}")
+    snd = entry.get("sound")
+    if isinstance(snd, dict):
+        parts.append(f"sound={snd['sound']}({snd['volume']})")
+    if entry.get("disable_drop_sound"):
+        parts.append("muted")
+    return ", ".join(parts) if parts else "default"
+
+
+@filter_app.command("simulate")
+def filter_simulate_cmd(
+    filter_file_or_text: Annotated[
+        str, typer.Argument(help="Path to .filter file or inline .filter text.")
+    ],
+    base: Annotated[
+        str | None,
+        typer.Option("--base", help="Item BaseType (e.g. 'Divine Orb', 'Zealot Bow')."),
+    ] = None,
+    item_class: Annotated[
+        str | None,
+        typer.Option("--class", help="PoE2 filter Class (auto-inferred from --base if omitted)."),
+    ] = None,
+    rarity: Annotated[
+        str | None,
+        typer.Option("--rarity", help="Item rarity: Normal, Magic, Rare, or Unique."),
+    ] = None,
+    ilvl: Annotated[
+        int | None,
+        typer.Option("--ilvl", help="ItemLevel (default 80, or GemLevel for uncut gems)."),
+    ] = None,
+    area_level: Annotated[
+        int | None,
+        typer.Option("--area-level", help="Zone AreaLevel (default 80)."),
+    ] = None,
+    drop_level: Annotated[
+        int | None,
+        typer.Option("--drop-level", help="Override DropLevel (auto-inferred if omitted)."),
+    ] = None,
+    quality: Annotated[
+        int, typer.Option("--quality", help="Item quality percentage (0..100).")
+    ] = 0,
+    stack: Annotated[int, typer.Option("--stack", help="Currency/item StackSize (default 1).")] = 1,
+    waystone_tier: Annotated[
+        int | None,
+        typer.Option("--waystone-tier", help="WaystoneTier (1..16)."),
+    ] = None,
+    gem_level: Annotated[
+        int | None,
+        typer.Option("--gem-level", help="GemLevel (1..21)."),
+    ] = None,
+    sockets: Annotated[
+        int, typer.Option("--sockets", help="Number of Rune/Augment sockets (0..6).")
+    ] = 0,
+    corrupted: Annotated[
+        bool, typer.Option("--corrupted", help="Simulate a corrupted drop.")
+    ] = False,
+    mod: Annotated[
+        list[str] | None,
+        typer.Option("--mod", help="Explicit mod name/text (repeatable for HasExplicitMod)."),
+    ] = None,
+    item_file: Annotated[
+        Path | None,
+        typer.Option("--item-file", help="Path to PoE2 Ctrl+C clipboard item text file."),
+    ] = None,
+    preset: Annotated[
+        str | None,
+        typer.Option(
+            "--preset",
+            help="Run a named multi-item drop suite (e.g. 'standard' — 8 realistic endgame drops).",
+        ),
+    ] = None,
+    json_output: JsonOpt = False,
+) -> None:
+    """FilterBlade-style loot drop simulator: evaluate items against a PoE2 .filter."""
+
+    def _compute() -> dict[str, Any]:
+        from poe2brain.mcp.filter_tools import execute_filter_simulate
+
+        return execute_filter_simulate(
+            filter_file_or_text=filter_file_or_text,
+            preset=preset,
+            base=base,
+            item_class=item_class,
+            rarity=rarity,
+            item_level=ilvl,
+            area_level=area_level,
+            drop_level=drop_level,
+            quality=quality,
+            stack_size=stack,
+            waystone_tier=waystone_tier,
+            gem_level=gem_level,
+            sockets=sockets,
+            corrupted=corrupted,
+            explicit_mods=mod,
+            item_file=item_file,
+        )
+
+    def _render(data: dict[str, Any]) -> None:
+        from rich.table import Table
+
+        if "results" in data:
+            tbl = Table(
+                title=(
+                    f"PoE2 {data['patch']} Filter Simulation — "
+                    f"preset={data.get('preset')} ({data['total_blocks']} blocks)"
+                )
+            )
+            tbl.add_column("Drop", style="bold")
+            tbl.add_column("Action")
+            tbl.add_column("Line", justify="right")
+            tbl.add_column("Section / Rule")
+            tbl.add_column("Style / Audio")
+            for res in data["results"]:
+                it = res["item"]
+                act = res["action"]
+                col = "green" if act == "Show" else ("red" if act == "Hide" else "yellow")
+                label = it.get("label") or it["base_type"]
+                sec = res.get("section") or res.get("rule_comment") or "-"
+                tbl.add_row(
+                    label,
+                    f"[{col}]{act}[/{col}]",
+                    f"L{res['rule_line']}" if res.get("rule_line") else "-",
+                    str(sec)[:44],
+                    _format_sim_style_summary(res),
+                )
+            console.print(tbl)
+            return
+
+        act = data["action"]
+        col = "green" if act == "Show" else ("red" if act == "Hide" else "yellow")
+        it = data["item"]
+        console.print(
+            f"[bold cyan]Filter Simulate[/bold cyan] — [bold]{it['base_type']}[/bold] "
+            f"({it.get('item_class') or '?'}, {it['rarity']}, ilvl {it['item_level']}) -> "
+            f"[bold {col}]{act}[/bold {col}]"
+            + (f" at L{data['rule_line']}" if data.get("rule_line") else " (unmatched fallback)")
+        )
+        if data.get("section"):
+            console.print(f"  Section : {data['section']}")
+        if data.get("rule_comment"):
+            console.print(f"  Comment : {data['rule_comment']}")
+        if data.get("matched_conditions"):
+            console.print(f"  Matched : {', '.join(data['matched_conditions'])}")
+        console.print(f"  Style   : {_format_sim_style_summary(data)}")
+        if len(data.get("cascade_trace") or []) > 1:
+            console.print(f"  Cascade : {len(data['cascade_trace'])} blocks hit via Continue")
 
     _run_cli(json_output, _compute, _render)

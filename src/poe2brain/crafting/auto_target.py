@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""PoB2-driven auto-target crafting planner and Patch 0.5.5 Omen discoverability catalog."""
+"""PoB2-driven auto-target crafting planner and PoE2 Omen discoverability catalog."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -14,8 +14,10 @@ import httpx
 from pydantic import Field
 
 from poe2brain.config import DEFAULT_LEAGUE, POE2_PATCH
+from poe2brain.crafting.mechanics import omen_target_phrase, parse_omen_rule
 from poe2brain.crafting.planner import CraftingPlanner
 from poe2brain.crafting.pool import (
+    MARK_OF_ABYSS_MOD_ID,
     AffixSide,
     BaseItemEntry,
     LeverEntry,
@@ -26,13 +28,14 @@ from poe2brain.crafting.pool import (
     _strip_numbers_to_pattern,
 )
 from poe2brain.models.builds import SlotStatWeights, StatWeightEntry
-from poe2brain.models.common import Poe2Model
+from poe2brain.models.common import Poe2Model, PricedReport
 from poe2brain.models.crafting import CraftPlanResult
+from poe2brain.trade.price_snapshot import price_meta, resolve_crafting_price_snapshot
 
 if TYPE_CHECKING:
     from poe2brain.pob.service import BuildService
 
-# Canonical live Patch 0.5.5 craftable fallback bases when a build slot is empty or non-craftable.
+# Canonical live PoE2 craftable fallback bases when a build slot is empty or non-craftable.
 _DEFAULT_SLOT_CRAFT_BASES: dict[str, str] = {
     "weapon 1": "Heavy Bow",
     "weapon 1 swap": "Heavy Bow",
@@ -328,7 +331,7 @@ class AutoCraftPlanReport(Poe2Model):
 
 
 class CraftOmenEntry(Poe2Model):
-    """Discoverability record for a single PoE2 Patch 0.5.5 Omen."""
+    """Discoverability record for a single PoE2 Omen."""
 
     lever_id: str
     name: str
@@ -341,12 +344,11 @@ class CraftOmenEntry(Poe2Model):
     price_exalted: float | None = None
 
 
-class CraftOmenCatalogReport(Poe2Model):
-    """Full catalog of SQLite PoE2 Patch 0.5.5 Omens with solver modeling status and prices."""
+class CraftOmenCatalogReport(PricedReport):
+    """Full catalog of SQLite PoE2 Omens with solver modeling status and prices."""
 
     patch: str = POE2_PATCH
     league: str = DEFAULT_LEAGUE
-    price_source: str = "reference_crafting_prices"
     total_omens: int = 0
     modeled_count: int = 0
     unmodeled_count: int = 0
@@ -398,10 +400,10 @@ def _index_craftable_ladders(
     forced_mod_ids: set[str] = set()
     for cat in ("essence", "perfect_or_corrupted_essence", "alloy"):
         for lv in engine.list_levers(cat, active_only=True):
-            if lv.name == "Essence of the Abyss":
-                continue
             forced = engine._lookup_forced_mod_entry(base, lv)
-            if forced is not None and forced.required_level <= ilvl:
+            if forced is None or forced.mod_id == MARK_OF_ABYSS_MOD_ID:
+                continue
+            if forced.required_level <= ilvl:
                 forced_mod_ids.add(forced.mod_id)
 
     grouped: dict[tuple[str, str], list[ModEntry]] = {}
@@ -712,6 +714,7 @@ def derive_auto_craft_targets(
     planner: CraftingPlanner | None = None,
     currency_prices_ex: dict[str, float] | None = None,
     n_sims: int = 1000,
+    exploit_mode: bool = False,
 ) -> AutoCraftPlanReport:
     """Derive verified SQLite craft targets from PoB2 stat weights and solve the MDP plan."""
     eff_max_targets = max(1, int(max_targets))
@@ -956,6 +959,7 @@ def derive_auto_craft_targets(
             base=base.name,
             ilvl=ilvl,
             target_mods=selected_specs,
+            exploit_mode=exploit_mode,
             currency_prices_ex=prices,
             league=league,
             n_sims=n_sims,
@@ -982,62 +986,34 @@ def derive_auto_craft_targets(
 def _classify_omen_reason(
     lever: LeverEntry,
     ops: Sequence[str],
+    resolve: Callable[[str], LeverEntry | None],
 ) -> tuple[bool, str]:
+    effect = " ".join(lever.description.split())
     if ops:
         op_labels = ", ".join(_OPERATOR_LABEL.get(op, op) for op in ops)
-        effect = lever.description.replace("\n", " ").strip()
-        if effect:
-            return True, f"Modeled with {op_labels}: {effect}"
-        return True, f"Modeled in crafting MDP with {op_labels}."
+        return True, f"Modeled with {op_labels}: {effect}".rstrip(": ")
 
     if not lever.is_active_drop_in_patch:
         return (
             False,
-            "Removed/legacy in Patch 0.5.5 (phased out in Patch 0.4/0.5; excluded from active "
+            "Removed/legacy in live PoE2 (phased out in Patch 0.4/0.5; excluded from active "
             "crafting solver).",
         )
 
-    desc_low = lever.description.lower()
-    lid = lever.lever_id
-    if (
-        "vaal orb" in desc_low
-        or "corrupting" in desc_low
-        or "sanctif" in desc_low
-        or lid in ("omen_of_corruption", "omen_of_putrefaction", "omen_of_sanctification")
-    ):
-        return (
-            False,
-            "Vaal/corrupt-only or Sanctification terminal outcome omen (outside affix-pool MDP).",
-        )
-    if "divine orb" in desc_low or lid == "omen_of_the_blessed":
-        return (
-            False,
-            "Divine Orb roll/implicit omen (affix-tier MDP does not model Divine roll ranges).",
-        )
-    if "orb of chance" in desc_low or lid in ("omen_of_chance", "omen_of_the_ancients"):
-        return (
-            False,
-            "Orb of Chance Unique-chancing omen (not modeled in rare-item affix crafting MDP).",
-        )
-    if "waystone" in desc_low or lid.startswith("omen_of_chaotic_"):
-        return (
-            False,
-            "Waystone-only Chaos crafting omen (outside equipment affix crafting MDP).",
-        )
-    if "logbook" in desc_low or lid.endswith("_saga"):
-        return (
-            False,
-            "Expedition Logbook encounter/biome omen (non-crafting mapping utility).",
-        )
-    if "when you die" in desc_low or "low life" in desc_low:
-        return (
-            False,
-            "Non-crafting survival/combat trigger omen.",
-        )
-    return (
-        False,
-        "Non-crafting mapping/vendor/encounter utility omen.",
+    rule = parse_omen_rule(lever)
+    if rule is not None:
+        label = _OPERATOR_LABEL.get(rule.target.value, rule.target.value)
+        return False, f"Modifies {label}, but this effect is not modeled by the solver: {effect}"
+    target = omen_target_phrase(lever.description)
+    if target is None:
+        return False, f"Not an item-crafting Omen: {effect}"
+    target_lever = resolve(target)
+    target_effect = (
+        f" ({' '.join(target_lever.description.split())})"
+        if target_lever is not None and target_lever.description
+        else ""
     )
+    return False, f"Modifies the next {target}{target_effect}, outside affix crafting: {effect}"
 
 
 def _load_zh_names_for_omens(engine: ModPoolEngine, names: Sequence[str]) -> dict[str, str]:
@@ -1063,26 +1039,14 @@ def _load_zh_names_for_omens(engine: ModPoolEngine, names: Sequence[str]) -> dic
     return {en: zh for en, (_prio, zh) in best.items()}
 
 
-def _load_reference_prices_from_conn(engine: ModPoolEngine) -> dict[str, float]:
-    rows = engine._conn.execute(
-        "SELECT key, exalted FROM reference_crafting_prices WHERE kind = 'item'"
-    ).fetchall()
-    prices: dict[str, float] = {}
-    for row in rows:
-        val = float(row["exalted"])
-        if val >= 0.0:
-            prices[_norm_key(str(row["key"]))] = val
-    return prices
-
-
 def list_crafting_omens(
     *,
     db_path: Path | None = None,
     league: str = DEFAULT_LEAGUE,
-    offline_prices: bool = True,
+    offline_prices: bool = False,
     include_legacy: bool = True,
 ) -> CraftOmenCatalogReport:
-    """List every Patch 0.5.5 Omen in SQLite with modeling status, rationale, zh_name, and price."""
+    """List every PoE2 Omen in SQLite with modeling status, rationale, zh_name, and price."""
     with ModPoolEngine(db_path=db_path) as engine:
         modeled_ops_by_omen: dict[str, list[str]] = {}
         for op_spec in engine.kernel._operators_by_id.values():
@@ -1094,31 +1058,17 @@ def list_crafting_omens(
 
         all_omen_levers = engine.list_levers("omen", active_only=not include_legacy)
         zh_by_name = _load_zh_names_for_omens(engine, [lv.name for lv in all_omen_levers])
-        ref_prices = _load_reference_prices_from_conn(engine)
-
-        price_map = dict(ref_prices)
-        price_source = "reference_crafting_prices"
-        if not offline_prices:
-            from poe2brain.trade.economy import EconomyService
-
-            with EconomyService() as econ:
-                try:
-                    bulk = econ.get_bulk_crafting_prices(league)
-                    live_hits = 0
-                    for slug, quote in bulk.items():
-                        if quote is not None and quote.exalted >= 0.0:
-                            price_map[_norm_key(slug)] = float(quote.exalted)
-                            price_map[_norm_key(quote.name)] = float(quote.exalted)
-                            live_hits += 1
-                    if live_hits > 0:
-                        price_source = f"live_economy:{league}"
-                except (httpx.HTTPError, OSError):
-                    pass
+        snapshot = resolve_crafting_price_snapshot(league, offline_only=offline_prices)
+        price_map = (
+            {_norm_key(k): v for k, v in snapshot.prices_ex.items()} if snapshot else {}
+        )
 
         entries: list[CraftOmenEntry] = []
         for lv in all_omen_levers:
             ops = sorted(modeled_ops_by_omen.get(lv.lever_id, ()))
-            modeled, reason = _classify_omen_reason(lv, ops)
+            modeled, reason = _classify_omen_reason(
+                lv, ops, lambda name: engine._levers_by_key.get(_norm_key(name))
+            )
             raw_price = price_map.get(lv.lever_id)
             if raw_price is None:
                 raw_price = price_map.get(_norm_key(lv.name))
@@ -1147,7 +1097,7 @@ def list_crafting_omens(
     return CraftOmenCatalogReport(
         patch=POE2_PATCH,
         league=league,
-        price_source=price_source,
+        **price_meta(snapshot),
         total_omens=len(entries),
         modeled_count=modeled_cnt,
         unmodeled_count=len(entries) - modeled_cnt,

@@ -7,15 +7,28 @@ import math
 import re
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from poe2brain.config import get_gamedata_db_path
+from poe2brain.crafting.catalog_data import (
+    _CLASS_ALIAS_TO_EXACT_SLUG,
+    _norm_key,
+    spawn_weights,
+    string_tuple,
+)
+from poe2brain.crafting.mechanics import (
+    LEVER_ALIASES,
+    OFFICIAL_1_0_PATCH_NOTES_URL,
+    parse_currency_rule,
+)
 from poe2brain.models.common import AffixSide
 from poe2brain.models.items import ItemRarity, ModDomain, ParsedItem
 
 MARK_OF_ABYSS_MOD_ID = "MarkOfTheAbyssalLord"
+# Forced-mod ids that grant the Mark of the Abyssal Lord (a Desecration enabler, not a stat mod).
+ABYSS_MARK_FORCED_MOD_IDS: frozenset[str] = frozenset({"EssenceAbyssSuffix"})
 
 POB_CLASS_TO_SLUG_PREFIX: dict[str, str] = {
     "Helmet": "Helmets",
@@ -23,6 +36,10 @@ POB_CLASS_TO_SLUG_PREFIX: dict[str, str] = {
     "Gloves": "Gloves",
     "Boots": "Boots",
     "Shield": "Shields",
+    "Tower Shield": "Shields_str",
+    "Crest Shield": "Shields_str_int",
+    "Targe": "Shields_str_dex",
+    "Round Shield": "Shields_str_dex",  # soft alias for official 1.0 Targes
     "Buckler": "Bucklers",
     "Focus": "Foci",
     "Belt": "Belts",
@@ -48,40 +65,12 @@ POB_CLASS_TO_SLUG_PREFIX: dict[str, str] = {
     "Claw": "Claws",
     "Talisman": "Talismans",
     "Trap": "Traps",
-}
-
-_LEVER_ALIASES: dict[str, str] = {
-    "transmute": "orb_of_transmutation",
-    "transmutation": "orb_of_transmutation",
-    "greater_transmute": "greater_orb_of_transmutation",
-    "perfect_transmute": "perfect_orb_of_transmutation",
-    "augment": "orb_of_augmentation",
-    "augmentation": "orb_of_augmentation",
-    "greater_augment": "greater_orb_of_augmentation",
-    "perfect_augment": "perfect_orb_of_augmentation",
-    "regal": "regal_orb",
-    "greater_regal": "greater_regal_orb",
-    "perfect_regal": "perfect_regal_orb",
-    "exalt": "exalted_orb",
-    "exalted": "exalted_orb",
-    "greater_exalt": "greater_exalted_orb",
-    "greater_exalted": "greater_exalted_orb",
-    "perfect_exalt": "perfect_exalted_orb",
-    "perfect_exalted": "perfect_exalted_orb",
-    "chaos": "chaos_orb",
-    "greater_chaos": "greater_chaos_orb",
-    "perfect_chaos": "perfect_chaos_orb",
-    "annul": "orb_of_annulment",
-    "annulment": "orb_of_annulment",
-    "alchemy": "orb_of_alchemy",
-    "fracture": "fracturing_orb",
-    "fracturing": "fracturing_orb",
-    "whittling": "omen_of_whittling",
+    "TrapTool": "Traps",
 }
 
 
 class RemovedLeverError(ValueError):
-    """Raised when a caller requests a crafting currency/omen removed or absent in PoE2 0.5.5."""
+    """Raised when a caller requests a crafting currency/omen removed or absent in live PoE2."""
 
 
 _POE1_REMOVED_LEVER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -122,8 +111,315 @@ _WEAPON_FALLBACK_SLUGS: frozenset[str] = frozenset(
         "Quarterstaves",
         "Crossbows",
         "Talismans",
+        "Traps",
     }
 )
+
+
+_LIVE_1_0_BASE_CLASSES: frozenset[str] = frozenset(
+    {
+        "One Hand Sword",
+        "Two Hand Sword",
+        "Dagger",
+        "Trap",
+        "TrapTool",
+        "Targe",
+        "Tower Shield",
+        "Crest Shield",
+    }
+)
+
+_MARTIAL_WEAPON_SLUGS: frozenset[str] = frozenset(
+    {
+        "Claws",
+        "Daggers",
+        "One_Hand_Swords",
+        "One_Hand_Axes",
+        "One_Hand_Maces",
+        "Spears",
+        "Flails",
+        "Bows",
+        "Two_Hand_Swords",
+        "Two_Hand_Axes",
+        "Two_Hand_Maces",
+        "Quarterstaves",
+        "Crossbows",
+        "Talismans",
+        "Traps",
+    }
+)
+
+_BASE_NAME_RENAMES_1_0: dict[str, str] = {
+    "bladed spear": "Sword Spear",
+    "sword spear": "Bladed Spear",
+}
+
+
+def collect_1_0_crafting_pool_warnings(
+    base: BaseItemEntry,
+    specs: Sequence[TargetSpec],
+) -> list[str]:
+    """Emit official PoE2 1.0.0 mod-pool drift warnings whenever local `mod_tiers` predate 1.0."""
+    slug = base.poe2db_slug
+    out: list[str] = []
+    texts = [
+        f"{sp.label} {' '.join(e.stat_text for e in sp.matching_entries[:2])}".lower()
+        for sp in specs
+    ]
+
+    if slug == "Quivers" and any(
+        any(el in txt for el in ("fire damage", "cold damage", "lightning damage"))
+        and "to attacks" in txt
+        for txt in texts
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: Top ilvl-75 flat Elemental Damage to Attacks prefixes "
+            "(Cremating Fire, Entombing Cold, Electrocuting Lightning) were removed from Quivers "
+            "(up to ilvl-65 Blasting/Polar/Discharging and Flaring Physical remain; "
+            f"{OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug in ("Wands", "Staves", "Foci") and any(
+        "level of" in txt
+        and "spell" in txt
+        and (
+            not sp.matching_entries
+            or any(e.affix_side == AffixSide.SUFFIX for e in sp.matching_entries)
+        )
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: +Level of Spell Skills on Staves, Wands, and Foci moved "
+            "from Suffix to Prefix and was lowered (Staff up to +4 all / +5 specific, Wand +3/+4, "
+            f"Focus +1; % increased Spell/Type Damage prefixes became % More Damage; "
+            f"{OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug.startswith("Gloves") and any("critical damage bonus" in txt for txt in texts):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: Critical Damage Bonus was removed from Gloves and "
+            f"replaced by Critical Hit Chance ({OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug in ("Ruby", "Emerald", "Sapphire", "Diamond") or slug.startswith("Time-Lost_"):
+        if any("critical hit chance" in txt and "against you" not in txt for txt in texts):
+            out.append(
+                "PoE2 1.0.0 mod-pool change: Critical Hit Chance was removed from Jewels "
+                f"(generic Critical Damage Bonus remains; {OFFICIAL_1_0_PATCH_NOTES_URL})."
+            )
+
+        if any(
+            sp.mod_type
+            in (
+                "AttackCriticalStrikeMultiplier",
+                "SpellCritMultiplierForJewel",
+                "SpearCriticalDamage",
+            )
+            or sp.family_id in ("FormCritMultiplier", "SpearCriticalDamage")
+            or any(
+                e.mod_type
+                in (
+                    "AttackCriticalStrikeMultiplier",
+                    "SpellCritMultiplierForJewel",
+                    "SpearCriticalDamage",
+                )
+                for e in sp.matching_entries
+            )
+            or "critical spell damage bonus" in txt
+            or (
+                "critical damage bonus" in txt
+                and any(
+                    tok in txt
+                    for tok in (
+                        "for attack",
+                        "for spell",
+                        "with spear",
+                        "with bow",
+                        "with crossbow",
+                        "with mace",
+                        "with quarterst",
+                        "with sword",
+                        "with dagger",
+                        "with axe",
+                        "with claw",
+                        "with flail",
+                        "with staff",
+                        "with wand",
+                    )
+                )
+            )
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            out.append(
+                "PoE2 1.0.0 mod-pool change: Weapon- and skill-type-specific Critical Damage "
+                "Bonus modifiers are no longer obtainable on Jewels (generic Critical Damage "
+                f"Bonus remains across all Jewel types; {OFFICIAL_1_0_PATCH_NOTES_URL})."
+            )
+
+        purged_jewel_status: list[str] = []
+        if any(
+            sp.mod_type in ("BaseChanceToBleed", "HybridAbyssModJewelBleedChanceAndMagnitude")
+            or sp.family_id == "BleedChanceIncrease"
+            or "chance to inflict bleeding" in txt
+            or "chance to bleed" in txt
+            or any(
+                e.mod_type in ("BaseChanceToBleed", "HybridAbyssModJewelBleedChanceAndMagnitude")
+                for e in sp.matching_entries
+            )
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            purged_jewel_status.append("Bleeding on Hit")
+        if any(
+            sp.mod_type in ("BaseChanceToPoison", "HybridAbyssModJewelPoisonChanceAndMagnitude")
+            or sp.family_id == "PoisonChanceIncrease"
+            or "chance to poison" in txt
+            or any(
+                e.mod_type in ("BaseChanceToPoison", "HybridAbyssModJewelPoisonChanceAndMagnitude")
+                for e in sp.matching_entries
+            )
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            purged_jewel_status.append("Poison on Hit")
+        if any(
+            sp.mod_type == "AttacksBlindOnHitChance"
+            or sp.family_id == "BlindOnHit"
+            or ("blind" in txt and "on hit" in txt)
+            or any(e.mod_type == "AttacksBlindOnHitChance" for e in sp.matching_entries)
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            purged_jewel_status.append("Blind on Hit")
+        if any(
+            sp.mod_type == "DazeBuildup"
+            or sp.family_id == "DazeBuildup"
+            or ("daze" in txt and "on hit" in txt)
+            or any(e.mod_type == "DazeBuildup" for e in sp.matching_entries)
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            purged_jewel_status.append("Daze on Hit")
+        if any(
+            sp.mod_type == "IncisionChance"
+            or sp.family_id == "IncisionChance"
+            or "incision" in txt
+            or any(e.mod_type == "IncisionChance" for e in sp.matching_entries)
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            purged_jewel_status.append("Incision on Hit")
+        if purged_jewel_status:
+            out.append(
+                "PoE2 1.0.0 mod-pool change: Purged Jewel on-hit/chance modifiers "
+                f"({', '.join(purged_jewel_status)}) — Chance to inflict Bleeding, Poison, "
+                "Blind, Daze, and Incision on Hit can no longer roll on Jewels "
+                f"({OFFICIAL_1_0_PATCH_NOTES_URL})."
+            )
+
+        if any(
+            sp.mod_type
+            in (
+                "BowAttackSpeedForJewel",
+                "StaffAttackSpeedForJewel",
+                "CrossbowSpeed",
+                "SpearAttackSpeed",
+            )
+            or sp.family_id in ("CrossbowSpeed", "SpearAttackSpeed")
+            or (sp.family_id == "SpecificWeaponSpeed" and "attack speed" in txt)
+            or "attack speed with " in txt
+            or any(
+                e.mod_type
+                in (
+                    "BowAttackSpeedForJewel",
+                    "StaffAttackSpeedForJewel",
+                    "CrossbowSpeed",
+                    "SpearAttackSpeed",
+                )
+                for e in sp.matching_entries
+            )
+            for sp, txt in zip(specs, texts, strict=False)
+        ):
+            out.append(
+                "PoE2 1.0.0 mod-pool change: Weapon-specific Attack Speed modifiers can no "
+                "longer roll on Jewels — only generic increased Attack Speed applying to all "
+                f"weapon types remains ({OFFICIAL_1_0_PATCH_NOTES_URL})."
+            )
+
+    if slug == "Wands" and any(
+        "bleeding" in txt
+        or sp.mod_type == "BleedDotMultiplier"
+        or sp.family_id == "BleedingDamage"
+        or any(
+            e.mod_id == "AbyssModWandUlamanPrefixBleedMagnitude"
+            or (e.source_pool == "desecrated" and "bleed" in e.stat_text.lower())
+            for e in sp.matching_entries
+        )
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: The Desecrated Wand Prefix '27–38% increased Magnitude "
+            "of Bleeding you inflict' was replaced with '74–89% increased Damage Over Time' "
+            f"({OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug == "Belts" and any(
+        "swift alloy" in txt
+        or ("flask" in txt and "charges per second" in txt)
+        or sp.mod_type == "AllFlaskChargeGeneration"
+        or sp.family_id == "FlaskChargeGeneration"
+        or any(
+            e.currency_name == "Swift Alloy"
+            or e.mod_id == "AlloyFlaskChargesPerSecond1"
+            or e.mod_type == "AllFlaskChargeGeneration"
+            for e in sp.matching_entries
+        )
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: Swift Alloy no longer grants 'Flasks gain 0.75–1 "
+            "charges per Second' on Belts (Belts instead gained a normal Prefix ladder up to "
+            f"+0.56–0.62 Flask Charges per second; {OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug in _MARTIAL_WEAPON_SLUGS and any(
+        "to critical hit chance" in txt
+        or any(e.mod_type == "LocalBaseCriticalStrikeChance" for e in sp.matching_entries)
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: Martial weapon Critical Hit Chance modifiers changed "
+            "from flat +#% to Critical Hit Chance to local #% increased Critical Hit Chance "
+            f"({OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if slug in _MARTIAL_WEAPON_SLUGS and any(
+        "celestial alloy" in txt
+        or sp.mod_type in ("AccuracyAttackSpeedHybrid", "AlloyAccuracyAttackSpeedHybrid")
+        or any(
+            e.currency_name == "Celestial Alloy"
+            or e.mod_id == "AlloyAccuracyAttackSpeedHybrid1"
+            or e.mod_type in ("AccuracyAttackSpeedHybrid", "AlloyAccuracyAttackSpeedHybrid")
+            for e in sp.matching_entries
+        )
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 mod-pool change: Celestial Alloy on Martial Weapons now grants "
+            "5–8% increased Critical Hit Chance (previously 5–8% increased Attack Speed; "
+            f"{OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+
+    if base.name.lower() == "breach ring" and any(
+        "maximum quality" in txt
+        or "essence of the breach" in txt
+        or "EssenceBreach" in sp.matching_mod_ids
+        or any(e.mod_id == "EssenceBreach" for e in sp.matching_entries)
+        for sp, txt in zip(specs, texts, strict=False)
+    ):
+        out.append(
+            "PoE2 1.0.0 anti-synergy trap: Breach Ring already has 40% base maximum quality and "
+            "reaches the 50% on-item hard cap with a Vaal Catalysing Infuser (+10%). Applying "
+            "Essence of the Breach (+20% Maximum Quality, Fractured in 1.0.0) to a Breach Ring "
+            "wastes 10% quality, consumes a Prefix, and locks the Fracture slot (blocking "
+            f"Fracturing Orbs and Forgemarks; {OFFICIAL_1_0_PATCH_NOTES_URL})."
+        )
+    return out
 
 
 def base_matches_target_class(base: BaseItemEntry, target_class: str) -> bool:
@@ -131,8 +427,6 @@ def base_matches_target_class(base: BaseItemEntry, target_class: str) -> bool:
     if base.item_class == target_class:
         return True
     if target_class == "Weapon":
-        if base.item_class == "TrapTool":
-            return False
         if base.id.startswith("Metadata/Items/Weapons/"):
             return True
         if _WEAPON_CLASS_TAGS.intersection(base.tags):
@@ -199,6 +493,36 @@ class LeverEntry:
     description: str
 
 
+def _forced_mod_entry(
+    row: sqlite3.Row, slug: str, lever: LeverEntry, *, source_pool: str
+) -> ModEntry:
+    side_str = row["affix_side"]
+    side = AffixSide(side_str) if side_str in ("prefix", "suffix") else AffixSide.PREFIX
+    return ModEntry(
+        mod_id=row["mod_id"],
+        mod_type=row["mod_type"],
+        family_id=row["family_id"],
+        families=string_tuple(row["families_json"]),
+        base_group_slug=slug,
+        source_pool=source_pool,
+        affix_side=side,
+        affix_name=row["affix_name"],
+        internal_rank_asc=int(row["internal_rank_asc"]),
+        display_tier=int(row["display_tier"]),
+        required_level=int(row["required_level"]),
+        weight=0,
+        weight_confidence="deterministic",
+        boss_tag=None,
+        currency_name=lever.name,
+        is_alloy=lever.category == "alloy",
+        removes_mod=lever.category in ("perfect_or_corrupted_essence", "alloy"),
+        adds_tags=string_tuple(row["adds_tags_json"]),
+        spawn_weights=(),
+        mod_tags=string_tuple(row["mod_tags_json"]),
+        stat_text=row["stat_text"],
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CraftingMod:
     mod_id: str
@@ -214,6 +538,9 @@ class CraftingMod:
     fractured: bool = False
     is_desecrated: bool = False
     is_abyss_mark: bool = False
+    pending_mark: str | None = None
+    reforged_by: str | None = None
+    crafted: bool = False
 
     @classmethod
     def from_entry(
@@ -222,6 +549,7 @@ class CraftingMod:
         *,
         fractured: bool = False,
         is_desecrated: bool | None = None,
+        crafted: bool = False,
     ) -> CraftingMod:
         desec = is_desecrated if is_desecrated is not None else (entry.source_pool == "desecrated")
         return cls(
@@ -236,6 +564,7 @@ class CraftingMod:
             adds_tags=entry.adds_tags,
             mod_tags=entry.mod_tags,
             fractured=fractured,
+            crafted=crafted,
             is_desecrated=desec,
             is_abyss_mark=(
                 "Mark of the Abyssal Lord" in entry.stat_text
@@ -252,6 +581,16 @@ class CraftingState:
     mods: list[CraftingMod] = field(default_factory=list)
     quality: int = 0
     catalyst_tag: str | None = None
+    extra_blocked_families: frozenset[str] = field(default_factory=frozenset)
+
+    rune_sockets: int = 0
+    socketed_runes: tuple[str, ...] | None = ()
+
+    crafted_modifier_limit: int = 1
+
+    @property
+    def crafted_count(self) -> int:
+        return sum(m.crafted for m in self.mods)
 
     def clone(self) -> CraftingState:
         return CraftingState(
@@ -261,6 +600,10 @@ class CraftingState:
             mods=list(self.mods),
             quality=self.quality,
             catalyst_tag=self.catalyst_tag,
+            extra_blocked_families=self.extra_blocked_families,
+            rune_sockets=self.rune_sockets,
+            socketed_runes=self.socketed_runes,
+            crafted_modifier_limit=self.crafted_modifier_limit,
         )
 
     @property
@@ -281,11 +624,15 @@ class CraftingState:
 
     def has_open_prefix(self, rarity: ItemRarity | None = None) -> bool:
         max_p, _ = self.max_slots_for_rarity(rarity)
-        return self.prefix_count < max_p
+        return self.prefix_count < max_p and not self.unresolved_sides
 
     def has_open_suffix(self, rarity: ItemRarity | None = None) -> bool:
         _, max_s = self.max_slots_for_rarity(rarity)
-        return self.suffix_count < max_s
+        return self.suffix_count < max_s and not self.unresolved_sides
+
+    @property
+    def unresolved_sides(self) -> bool:
+        return any(m.affix_side == AffixSide.NONE for m in self.mods)
 
     @property
     def has_fractured(self) -> bool:
@@ -300,7 +647,10 @@ class CraftingState:
         return any(m.is_abyss_mark for m in self.mods)
 
     def blocked_families(self) -> set[str]:
-        return {fam for m in self.mods for fam in m.families}
+        fams = {fam for m in self.mods for fam in m.families}
+        if self.extra_blocked_families:
+            fams.update(self.extra_blocked_families)
+        return fams
 
     def effective_tags(self) -> set[str]:
         tags = set(self.base.tags)
@@ -320,6 +670,7 @@ class TargetSpec:
     matching_entries: tuple[ModEntry, ...]
     max_display_tier: int | None = 1
     defaulted_to_t1: bool = False
+    min_roll: float | None = None
 
     def is_satisfied_by(self, state: CraftingState) -> bool:
         return any(m.mod_id in self.matching_mod_ids for m in state.mods)
@@ -343,12 +694,15 @@ class PoolEvalResult:
     warnings: tuple[str, ...] = ()
 
 
-def _norm_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+def _split_stat_clauses(stat_text: str) -> list[str]:
+    if not stat_text:
+        return []
+    return [c.strip() for c in re.split(r"[\r\n]+|\s*;\s*", stat_text) if c.strip()]
 
 
 def _extract_primary_roll_bounds(stat_text: str) -> tuple[float, float] | None:
-    first_line = stat_text.splitlines()[0] if stat_text else ""
+    clauses = _split_stat_clauses(stat_text)
+    first_line = clauses[0] if clauses else ""
     range_m = re.search(r"\(([+-]?\d+(?:\.\d+)?)\s*-\s*([+-]?\d+(?:\.\d+)?)\)", first_line)
     if range_m:
         a, b = abs(float(range_m.group(1))), abs(float(range_m.group(2)))
@@ -407,7 +761,7 @@ class PoolCatalog:
         self._conn.close()
 
     def _load_levers(self) -> None:
-        rows = self._conn.execute("SELECT * FROM crafting_levers ORDER BY name").fetchall()
+        rows = self._conn.execute("SELECT * FROM crafting_levers ORDER BY name")
         for r in rows:
             side_raw = r["omen_side_constraint"]
             side = AffixSide(side_raw) if side_raw in ("prefix", "suffix") else None
@@ -417,7 +771,7 @@ class PoolCatalog:
                 category=r["category"],
                 is_active_drop_in_patch=bool(r["is_active_drop_in_patch"]),
                 applies_to_rarities=r["applies_to_rarities"],
-                target_classes=tuple(json.loads(r["target_classes_json"])),
+                target_classes=string_tuple(r["target_classes_json"]),
                 max_item_level=r["max_item_level"],
                 min_mod_level_floor=r["min_mod_level_floor"],
                 omen_side_constraint=side,
@@ -440,7 +794,20 @@ class PoolCatalog:
         return list(out)
 
     def resolve_lever(self, name_or_id: str, *, allow_legacy: bool = False) -> LeverEntry:
+        name_or_id = LEVER_ALIASES.get(name_or_id.strip(), name_or_id)
         key = _norm_key(name_or_id)
+        if any("\u4e00" <= ch <= "\u9fff" for ch in name_or_id):
+            # ASCII normalization loses Chinese names and previously matched the first lever.
+            rows = self._conn.execute(
+                "SELECT DISTINCT c.lever_id FROM entity_names n JOIN crafting_levers c "
+                "ON c.name=n.en_name WHERE n.zh_name=? AND n.locale LIKE 'zh-%'",
+                (name_or_id.strip(),),
+            ).fetchall()
+            if len(rows) != 1:
+                raise ValueError(f"Unknown or ambiguous crafting currency: {name_or_id!r}")
+            key = rows[0][0]
+        if not key:
+            raise ValueError(f"Unknown PoE2 crafting lever: {name_or_id!r}")
         if "recombinat" in key and not allow_legacy:
             raise RemovedLeverError(
                 "Recombinators (and Omen of Recombination) were phased out in PoE2 Patch 0.5 "
@@ -450,7 +817,7 @@ class PoolCatalog:
         if "homogenising" in key or "homogenizing" in key:
             key = key.replace("homogenizing", "homogenising")
 
-        key = _LEVER_ALIASES.get(key, key)
+        key = LEVER_ALIASES.get(key, key)
         entry = self._levers_by_key.get(key)
         if entry is None:
             for pat, poe1_label in _POE1_REMOVED_LEVER_PATTERNS:
@@ -470,9 +837,11 @@ class PoolCatalog:
             raise ValueError(f"Unknown PoE2 crafting lever: {name_or_id!r}")
         if not entry.is_active_drop_in_patch and not allow_legacy:
             raise RemovedLeverError(
-                f"{entry.name!r} is NOT active in PoE2 Patch 0.5.5: Omen of Homogenising "
-                "Exaltation/Coronation were removed from drop pools in Patch 0.4, and "
-                "Recombinators were phased out in Patch 0.5."
+                f"{entry.name!r} is NOT active in live PoE2: Omen of Homogenising "
+                "Exaltation/Coronation and Preserved Vertebrae stopped dropping in Patch 0.4, "
+                "Recombinators were phased out in Patch 0.5, and Ritual Chaotic Omens "
+                "(Rarity/Quantity/Monsters/Effectiveness) were removed in Patch 1.0.0 "
+                f"({OFFICIAL_1_0_PATCH_NOTES_URL})."
             )
         return entry
 
@@ -551,7 +920,7 @@ class PoolCatalog:
             lv
             for cat in ("essence", "perfect_or_corrupted_essence", "alloy")
             for lv in self.list_levers(cat, active_only=True)
-            if lv.name != "Essence of the Abyss" and lv.forced_mods
+            if lv.forced_mods and not ABYSS_MARK_FORCED_MOD_IDS.issuperset(lv.forced_mods.values())
         ]
         for sp in specs:
             if not sp.defaulted_to_t1:
@@ -593,7 +962,7 @@ class PoolCatalog:
         for prefix in ("Superior ", "Exceptional ", "Runeforged ", "Runemastered "):
             if clean.startswith(prefix):
                 clean = clean[len(prefix) :].strip()
-        # PoE2 0.5.5 shortened "<Type> Precursor Tablet" -> "<Type> Tablet"
+        # PoE2 shortened "<Type> Precursor Tablet" -> "<Type> Tablet"
         if clean.lower() == "precursor tablet":
             clean = "Irradiated Tablet"
         elif "precursor tablet" in clean.lower():
@@ -614,21 +983,34 @@ class PoolCatalog:
             (clean,),
         ).fetchone()
 
-        # 2. Match by poe2db_slug directly (prefer neutral base with fewest 'no_*' tags)
+        # 1b. Cross-patch base rename alias (e.g. 1.0 Bladed Spear <-> 0.5.5 Sword Spear)
+        if row is None and cache_key in _BASE_NAME_RENAMES_1_0:
+            row = self._conn.execute(
+                """
+                SELECT * FROM base_items
+                WHERE lower(name) = lower(?) AND poe2db_slug IS NOT NULL
+                ORDER BY is_live_poe2 DESC, drop_level DESC
+                LIMIT 1
+                """,
+                (_BASE_NAME_RENAMES_1_0[cache_key],),
+            ).fetchone()
+
+        # 2. Match by class alias or poe2db_slug directly (prefer neutral base)
         if row is None:
+            slug_probe_direct = _CLASS_ALIAS_TO_EXACT_SLUG.get(cache_key, clean.replace(" ", "_"))
             slug_candidates = self._conn.execute(
                 """
                 SELECT * FROM base_items
                 WHERE lower(poe2db_slug) = lower(?)
                 ORDER BY is_live_poe2 DESC, drop_level DESC
                 """,
-                (clean.replace(" ", "_"),),
+                (slug_probe_direct,),
             ).fetchall()
             if slug_candidates:
                 slug_candidates.sort(
                     key=lambda r: (
                         sum(1 for t in json.loads(r["tags_json"]) if t.startswith("no_")),
-                        -int(r["is_live_poe2"]),
+                        -int(bool(r["is_live_poe2"]) or r["item_class"] in _LIVE_1_0_BASE_CLASSES),
                         -int(r["drop_level"]),
                     )
                 )
@@ -694,7 +1076,7 @@ class PoolCatalog:
             max_suffixes=int(row["max_suffixes"]),
             tags=tuple(json.loads(row["tags_json"])),
             implicits=tuple(json.loads(row["implicits_json"])),
-            is_live_poe2=bool(row["is_live_poe2"]),
+            is_live_poe2=bool(row["is_live_poe2"]) or row["item_class"] in _LIVE_1_0_BASE_CLASSES,
         )
         self._bases_cache[cache_key] = entry
         return entry
@@ -705,7 +1087,7 @@ class PoolCatalog:
                 "SELECT * FROM mod_tiers WHERE base_group_slug = ? "
                 "ORDER BY affix_side, mod_type, display_tier",
                 (base_slug,),
-            ).fetchall()
+            )
             parsed: list[ModEntry] = []
             for r in rows:
                 side_str = r["affix_side"]
@@ -714,16 +1096,12 @@ class PoolCatalog:
                     if side_str in AffixSide._value2member_map_
                     else AffixSide.NONE
                 )
-                sw_raw = json.loads(r["spawn_weights_json"])
-                sw_tuples = tuple(
-                    (str(x["tag"]), int(x["weight"])) for x in sw_raw if isinstance(x, dict)
-                )
                 parsed.append(
                     ModEntry(
                         mod_id=r["mod_id"],
                         mod_type=r["mod_type"],
                         family_id=r["family_id"],
-                        families=tuple(json.loads(r["families_json"])),
+                        families=string_tuple(r["families_json"]),
                         base_group_slug=r["base_group_slug"],
                         source_pool=r["source_pool"],
                         affix_side=side,
@@ -737,9 +1115,9 @@ class PoolCatalog:
                         currency_name=r["currency_name"],
                         is_alloy=bool(r["is_alloy"]),
                         removes_mod=bool(r["removes_mod"]),
-                        adds_tags=tuple(json.loads(r["adds_tags_json"])),
-                        spawn_weights=sw_tuples,
-                        mod_tags=tuple(json.loads(r["mod_tags_json"])),
+                        adds_tags=string_tuple(r["adds_tags_json"]),
+                        spawn_weights=spawn_weights(r["spawn_weights_json"]),
+                        mod_tags=string_tuple(r["mod_tags_json"]),
                         stat_text=r["stat_text"],
                     )
                 )
@@ -761,31 +1139,15 @@ class PoolCatalog:
                     if frow is not None and frow["affix_side"] in ("prefix", "suffix"):
                         seen_ids.add(forced_mid)
                         parsed.append(
-                            ModEntry(
-                                mod_id=frow["mod_id"],
-                                mod_type=frow["mod_type"],
-                                family_id=frow["family_id"],
-                                families=tuple(json.loads(frow["families_json"])),
-                                base_group_slug=base_slug,
-                                source_pool=frow["source_pool"]
-                                if frow["source_pool"] != "normal"
-                                else "essence",
-                                affix_side=AffixSide(frow["affix_side"]),
-                                affix_name=frow["affix_name"],
-                                internal_rank_asc=int(frow["internal_rank_asc"]),
-                                display_tier=int(frow["display_tier"]),
-                                required_level=int(frow["required_level"]),
-                                weight=0,
-                                weight_confidence="deterministic",
-                                boss_tag=None,
-                                currency_name=lv.name,
-                                is_alloy=lv.category == "alloy",
-                                removes_mod=lv.category
-                                in ("perfect_or_corrupted_essence", "alloy"),
-                                adds_tags=tuple(json.loads(frow["adds_tags_json"])),
-                                spawn_weights=(),
-                                mod_tags=tuple(json.loads(frow["mod_tags_json"])),
-                                stat_text=frow["stat_text"],
+                            _forced_mod_entry(
+                                frow,
+                                base_slug,
+                                lv,
+                                source_pool=(
+                                    "essence"
+                                    if frow["source_pool"] == "normal"
+                                    else frow["source_pool"]
+                                ),
                             )
                         )
             self._mods_by_slug[base_slug] = parsed
@@ -795,8 +1157,29 @@ class PoolCatalog:
             return list(all_mods)
         return [m for m in all_mods if m.source_pool == source_pool]
 
+    def forced_mod_entries(self, base: BaseItemEntry, lever: LeverEntry) -> list[ModEntry]:
+        """Resolve both deterministic grants and weighted currency-specific pools."""
+        if lever.forced_mods:
+            entry = self.lookup_forced_mod_entry(base, lever)
+            return [entry] if entry else []
+        return [
+            m
+            for m in self.get_mod_tiers(base.poe2db_slug)
+            if m.currency_name == lever.name and m.weight > 0
+        ]
+
     def lookup_forced_mod_entry(self, base: BaseItemEntry, lever: LeverEntry) -> ModEntry | None:
-        if lever.name == "Essence of the Abyss":
+        mod_id = lever.forced_mods.get(base.poe2db_slug) or lever.forced_mods.get(base.item_class)
+        if mod_id is None:
+            for k, v in lever.forced_mods.items():
+                mapped_pref = POB_CLASS_TO_SLUG_PREFIX.get(k)
+                if mapped_pref and base.poe2db_slug.startswith(mapped_pref):
+                    mod_id = v
+                    break
+        if mod_id is None:
+            return None
+
+        if mod_id in ABYSS_MARK_FORCED_MOD_IDS:
             return ModEntry(
                 mod_id=MARK_OF_ABYSS_MOD_ID,
                 mod_type=MARK_OF_ABYSS_MOD_ID,
@@ -821,16 +1204,6 @@ class PoolCatalog:
                 stat_text="Bears the Mark of the Abyssal Lord",
             )
 
-        mod_id = lever.forced_mods.get(base.poe2db_slug) or lever.forced_mods.get(base.item_class)
-        if mod_id is None:
-            for k, v in lever.forced_mods.items():
-                mapped_pref = POB_CLASS_TO_SLUG_PREFIX.get(k)
-                if mapped_pref and base.poe2db_slug.startswith(mapped_pref):
-                    mod_id = v
-                    break
-        if mod_id is None:
-            return None
-
         for entry in self.get_mod_tiers(base.poe2db_slug):
             if entry.mod_id == mod_id:
                 return entry
@@ -838,39 +1211,17 @@ class PoolCatalog:
         row = self._conn.execute(
             "SELECT * FROM mod_tiers WHERE mod_id = ? LIMIT 1", (mod_id,)
         ).fetchone()
-        if row is not None:
-            side_str = row["affix_side"]
-            side = AffixSide(side_str) if side_str in ("prefix", "suffix") else AffixSide.PREFIX
-            return ModEntry(
-                mod_id=row["mod_id"],
-                mod_type=row["mod_type"],
-                family_id=row["family_id"],
-                families=tuple(json.loads(row["families_json"])),
-                base_group_slug=base.poe2db_slug,
-                source_pool=row["source_pool"],
-                affix_side=side,
-                affix_name=row["affix_name"],
-                internal_rank_asc=int(row["internal_rank_asc"]),
-                display_tier=int(row["display_tier"]),
-                required_level=int(row["required_level"]),
-                weight=0,
-                weight_confidence="deterministic",
-                boss_tag=None,
-                currency_name=lever.name,
-                is_alloy=lever.category == "alloy",
-                removes_mod=lever.category in ("perfect_or_corrupted_essence", "alloy"),
-                adds_tags=tuple(json.loads(row["adds_tags_json"])),
-                spawn_weights=(),
-                mod_tags=tuple(json.loads(row["mod_tags_json"])),
-                stat_text=row["stat_text"],
-            )
-        return None
+        if row is None:
+            return None
+        return _forced_mod_entry(row, base.poe2db_slug, lever, source_pool=row["source_pool"])
 
     def resolve_target(
         self,
         base_slug: str,
         target: str | dict[str, Any] | TargetSpec,
         ilvl: int = 82,
+        *,
+        upgrade_ids: frozenset[str] = frozenset(),
     ) -> TargetSpec:
         if isinstance(target, TargetSpec):
             return target
@@ -923,6 +1274,7 @@ class PoolCatalog:
                 for m in candidates
                 if m.source_pool == hit.source_pool
                 and m.mod_type == hit.mod_type
+                and m.affix_side == hit.affix_side
                 and m.display_tier <= hit.display_tier
                 and m.required_level <= ilvl
             ]
@@ -990,12 +1342,14 @@ class PoolCatalog:
                 first_type = normal_only[0].mod_type
                 by_type = [m for m in normal_only if m.mod_type == first_type]
 
-        ilvl_ok = [m for m in by_type if m.required_level <= ilvl]
+        ilvl_ok = [m for m in by_type if m.required_level <= ilvl or m.mod_id in upgrade_ids]
         if not ilvl_ok:
             raise ValueError(
                 f"Target {query!r} on {base_slug!r} requires higher item level than ilvl={ilvl}"
             )
         ilvl_ok.sort(key=lambda m: m.display_tier)
+        if explicit_tier_given and max_tier is not None and ilvl_ok[0].display_tier > max_tier:
+            raise ValueError(f"T{max_tier} {query!r} requires higher item level than ilvl={ilvl}")
         best_available_tier = ilvl_ok[0].display_tier
         effective_max_tier = (
             max(best_available_tier, max_tier) if max_tier is not None else ilvl_ok[-1].display_tier
@@ -1019,7 +1373,9 @@ class PoolCatalog:
         # pattern (rejecting conditional variants like "while on Full Mana" or "further than 6m")
         # and its roll magnitude satisfies the target floor.
         if pool_filter is None:
-            top_line_pat = _strip_numbers_to_pattern(top.stat_text.splitlines()[0])
+            top_clauses = _split_stat_clauses(top.stat_text)
+            top_first = top_clauses[0] if top_clauses else top.stat_text
+            top_line_pat = _strip_numbers_to_pattern(top_first)
             chosen_bounds = [
                 b[0] for m in chosen if (b := _extract_primary_roll_bounds(m.stat_text)) is not None
             ]
@@ -1041,7 +1397,7 @@ class PoolCatalog:
                 matching_line = next(
                     (
                         ln
-                        for ln in cand.stat_text.splitlines()
+                        for ln in _split_stat_clauses(cand.stat_text)
                         if _strip_numbers_to_pattern(ln) == top_line_pat
                     ),
                     None,
@@ -1062,16 +1418,20 @@ class PoolCatalog:
             matching_mod_ids=frozenset(m.mod_id for m in chosen),
             matching_entries=tuple(chosen),
             max_display_tier=effective_max_tier,
+            min_roll=requested_val,
             defaulted_to_t1=(
                 not explicit_tier_given and requested_val is None and effective_max_tier == 1
             ),
         )
 
     def parse_state_from_item(self, item: ParsedItem) -> CraftingState:
-        base = self.resolve_base(item.base_type)
+        return self._parse_state_from_item(item, self.resolve_base(item.base_type))
+
+    def _parse_state_from_item(self, item: ParsedItem, base: BaseItemEntry) -> CraftingState:
         ilvl = item.item_level or max(base.drop_level, item.requirements.level, 82)
         all_tiers = self.get_mod_tiers(base.poe2db_slug)
 
+        normalize_clauses = item.base_type.isascii()
         pattern_map: dict[str, list[ModEntry]] = {}
         for entry in all_tiers:
             if entry.affix_side in (
@@ -1081,7 +1441,10 @@ class PoolCatalog:
                 "corrupted",
                 "corruption_upgrade",
             ):
-                pat = _strip_numbers_to_pattern(entry.stat_text)
+                stat = entry.stat_text
+                if normalize_clauses:
+                    stat = "\n".join(_split_stat_clauses(stat))
+                pat = _strip_numbers_to_pattern(stat)
                 pattern_map.setdefault(pat, []).append(entry)
 
         catalyst_scalar = (
@@ -1185,12 +1548,19 @@ class PoolCatalog:
 
             return best_entry
 
+        # Fractured crafted modifiers have only the fractured domain on the
+        # clipboard. Resolve their second property from the granting currency.
+        def is_crafted(domain: ModDomain, entry: ModEntry | None) -> bool:
+            if domain == ModDomain.CRAFTED:
+                return True
+            if domain != ModDomain.FRACTURED or not entry or not entry.currency_name:
+                return False
+            lever = self._levers_by_key.get(_norm_key(entry.currency_name))
+            rule = parse_currency_rule(lever, db_path=self.db_path) if lever else None
+            return bool(rule and rule.adds_crafted)
+
         craft_mods: list[CraftingMod] = []
-        eff_pmods = [
-            pm
-            for pm in item.mods
-            if pm.domain in (ModDomain.EXPLICIT, ModDomain.FRACTURED, ModDomain.DESECRATED)
-        ]
+        eff_pmods = item.crafting_mods()
         idx_pm = 0
         while idx_pm < len(eff_pmods):
             pmod = eff_pmods[idx_pm]
@@ -1198,8 +1568,8 @@ class PoolCatalog:
                 nxt_pm = eff_pmods[idx_pm + 1]
                 if (
                     pmod.domain == nxt_pm.domain
-                    and pmod.affix_name is None
-                    and nxt_pm.affix_name is None
+                    and pmod.affix_name == nxt_pm.affix_name
+                    and pmod.affix_side == nxt_pm.affix_side
                 ):
                     combo_text = f"{pmod.raw_text}\n{nxt_pm.raw_text}"
                     combo_pat = _strip_numbers_to_pattern(combo_text)
@@ -1234,6 +1604,7 @@ class PoolCatalog:
                                     CraftingMod.from_entry(
                                         chosen_combo,
                                         fractured=(pmod.domain == ModDomain.FRACTURED),
+                                        crafted=is_crafted(pmod.domain, chosen_combo),
                                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
                                     )
                                 )
@@ -1259,6 +1630,7 @@ class PoolCatalog:
                     CraftingMod.from_entry(
                         chosen,
                         fractured=(pmod.domain == ModDomain.FRACTURED),
+                        crafted=is_crafted(pmod.domain, chosen),
                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
                     )
                 )
@@ -1266,7 +1638,7 @@ class PoolCatalog:
                 side = (
                     pmod.affix_side
                     if pmod.affix_side in (AffixSide.PREFIX, AffixSide.SUFFIX)
-                    else AffixSide.PREFIX
+                    else AffixSide.NONE
                 )
                 syn_fam = f"Unknown_{len(craft_mods)}"
                 craft_mods.append(
@@ -1280,17 +1652,30 @@ class PoolCatalog:
                         required_level=pmod.required_level or 1,
                         stat_text=pmod.raw_text,
                         fractured=(pmod.domain == ModDomain.FRACTURED),
+                        crafted=pmod.domain == ModDomain.CRAFTED,
                         is_desecrated=(pmod.domain == ModDomain.DESECRATED),
                     )
                 )
             idx_pm += 1
 
+        if item.extra_suffixes:
+            base = replace(base, max_suffixes=base.max_suffixes + item.extra_suffixes)
         cat_tag = item.catalyst_type.split()[0].lower() if item.catalyst_type else None
+        rune_effect_lines = {m.raw_text for m in item.mods if m.domain == ModDomain.RUNE}
+        effect_only_runes = bool(rune_effect_lines) and (
+            not item.socketed_runes
+            or all(entry in rune_effect_lines for entry in item.socketed_runes)
+        )
         return CraftingState(
             base=base,
             ilvl=ilvl,
             rarity=item.rarity,
             mods=craft_mods,
+            crafted_modifier_limit=item.crafted_modifier_limit,
             quality=item.quality,
             catalyst_tag=cat_tag,
+            rune_sockets=item.rune_sockets,
+            # A combined rune effect can come from several sockets. Keep an unknown
+            # count when input supplies only rune effects, without socketed rune identities.
+            socketed_runes=None if effect_only_runes else tuple(item.socketed_runes),
         )

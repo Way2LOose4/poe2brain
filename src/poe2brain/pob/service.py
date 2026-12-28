@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import json
 import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -14,11 +15,14 @@ import httpx
 
 from poe2brain.config import DEFAULT_LEAGUE
 from poe2brain.http import Poe2HttpClient
+from poe2brain.i18n import translate_zh_query
+from poe2brain.i18n.slang import ASCENDANCY_ZH_ALIASES
 from poe2brain.models.builds import (
     BuildSlotComparison,
     BuildStats,
     CalcBreakdownReport,
     DewateredAudit,
+    GemEdit,
     GoldRespecEstimate,
     HcRipAuditReport,
     ItemUpgradeDiff,
@@ -27,8 +31,8 @@ from poe2brain.models.builds import (
     RuneOptimizationReport,
     SlotStatWeights,
     SupportGemRankingReport,
-    WhatIfReport,
 )
+from poe2brain.pob.arguments import normalize_build_text, resolve_build_input
 from poe2brain.pob.audit import (
     _CONDITIONAL_PADDING_SUPPORTS as _CONDITIONAL_PADDING_SUPPORTS,
 )
@@ -40,18 +44,19 @@ from poe2brain.pob.audit import (
 )
 from poe2brain.pob.bridge import (
     Pob2Bridge,
+    Pob2BridgeError,
     close_default_pob2_bridge,
     get_default_pob2_bridge,
 )
 from poe2brain.pob.fix_gaps import GapFixReport
 from poe2brain.pob.fix_gaps import fix_build_gaps as _fix_build_gaps
+from poe2brain.pob.guide_text import GuideTextSpec
 from poe2brain.pob.hc_audit import (
     _evaluate_hc_rip_risks as _evaluate_hc_rip_risks,
 )
 from poe2brain.pob.hc_audit import (
     audit_hc_rip_risks as _audit_hc_rip_risks,
 )
-from poe2brain.pob.local_sync import build_input_file
 from poe2brain.pob.optimizer import (
     LIQUID_EMOTION_BY_RECIPE_TOKEN as LIQUID_EMOTION_BY_RECIPE_TOKEN,
 )
@@ -69,6 +74,9 @@ from poe2brain.pob.optimizer import (
 )
 from poe2brain.pob.optimizer import (
     _rewrite_item_runes as _rewrite_item_runes,
+)
+from poe2brain.pob.optimizer import (
+    build_trade2_weighted_filter as _build_trade2_weighted_filter,
 )
 from poe2brain.pob.optimizer import (
     diff_passive_nodes as _diff_passive_nodes,
@@ -114,7 +122,9 @@ from poe2brain.pob.stats import (
 from poe2brain.pob.tree_ops import (
     PassivePruneReport,
     PassiveWheelReport,
+    SteinerTreeReport,
     WeaponSetTreeReport,
+    path_to_node,
 )
 from poe2brain.pob.tree_ops import (
     analyze_weapon_set_tree as _analyze_weapon_set_tree,
@@ -125,14 +135,20 @@ from poe2brain.pob.tree_ops import (
 from poe2brain.pob.tree_ops import (
     rank_passive_wheels as _rank_passive_wheels,
 )
-from poe2brain.pob.upgrades import (
-    ASCENDANCY_RESPEC_MULTIPLIER_0_5_5 as ASCENDANCY_RESPEC_MULTIPLIER_0_5_5,
+from poe2brain.pob.tree_ops import (
+    search_passive_tree as _search_passive_region,
+)
+from poe2brain.pob.tree_ops import (
+    solve_steiner_tree as _solve_steiner_tree,
 )
 from poe2brain.pob.upgrades import (
-    ATLAS_PASSIVE_RESPEC_GOLD_0_5_5 as ATLAS_PASSIVE_RESPEC_GOLD_0_5_5,
+    ASCENDANCY_RESPEC_MULTIPLIER as ASCENDANCY_RESPEC_MULTIPLIER,
 )
 from poe2brain.pob.upgrades import (
-    GOLD_RESPEC_PRICES_0_5_5 as GOLD_RESPEC_PRICES_0_5_5,
+    ATLAS_PASSIVE_RESPEC_GOLD as ATLAS_PASSIVE_RESPEC_GOLD,
+)
+from poe2brain.pob.upgrades import (
+    GOLD_RESPEC_PRICES as GOLD_RESPEC_PRICES,
 )
 from poe2brain.pob.upgrades import (
     LiveSlotUpgradeReport as LiveSlotUpgradeReport,
@@ -174,7 +190,18 @@ from poe2brain.pob.upgrades import (
     slot_resistance_floors as _slot_resistance_floors,
 )
 from poe2brain.pob.what_if import (
+    CompareAttributionReport,
+    VerifyExpectationReport,
+    WhatIfSimulationReport,
+)
+from poe2brain.pob.what_if import (
     _edit_pob_item_text as _edit_pob_item_text,
+)
+from poe2brain.pob.what_if import (
+    attribute_compare_slots as _attribute_compare_slots,
+)
+from poe2brain.pob.what_if import (
+    verify_expectation as _verify_expectation,
 )
 from poe2brain.pob.what_if import (
     what_if as _what_if,
@@ -231,6 +258,10 @@ class BuildService:
         self._trade_client = trade_client or Trade2Client(
             http_client=self.http_client, economy=self._economy_service
         )
+        self._scoped_dewatered_stats: dict[str, BuildStats] | None = None
+        self._in_live_slot_upgrades: bool = False
+        self.last_export_warnings: list[str] = []
+        self.last_export_diagnostics: dict[str, Any] | None = None
 
     def close(self) -> None:
         if self._owns_bridge:
@@ -276,9 +307,10 @@ class BuildService:
     ) -> BuildStats:
         params: dict[str, Any] = {"slot": slot}
         if class_name is not None:
-            params["className"] = class_name
+            params["className"] = translate_zh_query(class_name.strip())
         if ascendancy is not None:
-            params["ascendancy"] = ascendancy
+            asc = ascendancy.strip().removeprefix("The ")
+            params["ascendancy"] = ASCENDANCY_ZH_ALIASES.get(asc, asc)
         if level is not None:
             params["level"] = level
         if name is not None:
@@ -288,6 +320,36 @@ class BuildService:
 
     def delete_slot(self, slot: str) -> dict[str, Any]:
         return dict(self.bridge.call("delete_slot", {"slot": slot}))
+
+    @contextmanager
+    def ephemeral_slot(self, prefix: str = "ephemeral") -> Iterator[str]:
+        """Remove the temporary build and restore the prior selection if we still own it."""
+        info = self.list_slots()
+        existing = {str(entry.get("slot")) for entry in info.get("slots") or ()}
+        scratch = f"__{prefix}_{uuid.uuid4().hex[:8]}"
+        while scratch in existing:
+            scratch = f"__{prefix}_{uuid.uuid4().hex[:8]}"
+        with self._reserved_slot(scratch, restore_slot=info.get("activeSlot"), only_if_active=True):
+            yield scratch
+
+    @contextmanager
+    def _reserved_slot(
+        self, scratch: str, *, restore_slot: str | None, only_if_active: bool = False
+    ) -> Iterator[None]:
+        try:
+            yield
+        finally:
+            try:
+                if restore_slot and restore_slot != scratch:
+                    params = {"slot": restore_slot, "createIfMissing": False}
+                    if only_if_active:
+                        params["ifActive"] = scratch
+                    self.bridge.call("switch_slot", params)
+            finally:
+                try:
+                    self.delete_slot(scratch)
+                except (Pob2BridgeError, OSError, RuntimeError, ValueError):
+                    pass
 
     @contextmanager
     def _scratch_slot(
@@ -301,28 +363,116 @@ class BuildService:
         """Clone `source_slot` into an isolated scratch slot and always clean it up on exit."""
         scratch = f"__{prefix}_{uuid.uuid4().hex[:8]}"
         self.clone_slot(source_slot, scratch, activate=False)
-        try:
+        with self._reserved_slot(scratch, restore_slot=restore_slot):
             if dewater:
                 self.audit_build(slot=scratch, apply_dewater=True)
             yield scratch
+
+    def _push_undo_snapshot(self, slot: str = "main") -> dict[str, Any] | None:
+        if slot.startswith("__") or not hasattr(self.bridge, "push_undo_snapshot"):
+            return None
+        try:
+            return self.bridge.push_undo_snapshot(slot)
+        except (Pob2BridgeError, OSError):
+            return None
+
+    def _undo_with_history(self, slot: str = "main") -> dict[str, Any]:
+        raw = (
+            self.bridge.undo_slot(slot)
+            if hasattr(self.bridge, "undo_slot")
+            else dict(self.bridge.call("undo", {"slot": slot}))
+        )
+        stats = self.get_stats(slot=slot)
+        return {
+            "slot": slot,
+            "action": "undo",
+            "rev": raw.get("rev"),
+            "undo_depth": int(raw.get("undoDepth", 0)),
+            "redo_depth": int(raw.get("redoDepth", 0)),
+            "max_depth": int(raw.get("maxDepth", 30)),
+            "stats": stats,
+        }
+
+    def _redo_with_history(self, slot: str = "main") -> dict[str, Any]:
+        raw = (
+            self.bridge.redo_slot(slot)
+            if hasattr(self.bridge, "redo_slot")
+            else dict(self.bridge.call("redo", {"slot": slot}))
+        )
+        stats = self.get_stats(slot=slot)
+        return {
+            "slot": slot,
+            "action": "redo",
+            "rev": raw.get("rev"),
+            "undo_depth": int(raw.get("undoDepth", 0)),
+            "redo_depth": int(raw.get("redoDepth", 0)),
+            "max_depth": int(raw.get("maxDepth", 30)),
+            "stats": stats,
+        }
+
+    def _history_status(self, slot: str = "main") -> dict[str, Any]:
+        if hasattr(self.bridge, "history_status"):
+            return self.bridge.history_status(slot)
+        return {"slot": slot, "undoDepth": 0, "redoDepth": 0, "maxDepth": 30}
+
+    @contextmanager
+    def _reuse_dewatered_stats(
+        self,
+        stats_by_slot: Mapping[str, BuildStats],
+    ) -> Iterator[None]:
+        prev = self._scoped_dewatered_stats
+        self._scoped_dewatered_stats = dict(stats_by_slot)
+        try:
+            yield
         finally:
-            try:
-                if restore_slot is not None:
-                    self.bridge.call(
-                        "switch_slot", {"slot": restore_slot, "createIfMissing": False}
-                    )
-            finally:
-                try:
-                    self.bridge.call("delete_slot", {"slot": scratch})
-                except Exception:
-                    pass
+            self._scoped_dewatered_stats = prev
+
+    def _attribute_compare_slots(
+        self,
+        slot_a: str,
+        slot_b: str,
+        *,
+        dewater: bool = False,
+        precomputed_a: tuple[dict[str, Any], str, BuildStats] | None = None,
+        precomputed_b: tuple[dict[str, Any], str, BuildStats] | None = None,
+    ) -> CompareAttributionReport:
+        return _attribute_compare_slots(
+            self,
+            slot_a,
+            slot_b,
+            dewater=dewater,
+            precomputed_a=precomputed_a,
+            precomputed_b=precomputed_b,
+        )
+
+    def _solve_steiner_tree(
+        self,
+        targets: Sequence[str | int] | str,
+        *,
+        slot: str = "main",
+        stat: str = "FullDPS",
+        tree_path: Path | str | None = None,
+    ) -> SteinerTreeReport:
+        return _solve_steiner_tree(
+            self,
+            targets,
+            slot=slot,
+            stat=stat,
+            tree_path=tree_path,
+        )
 
     def undo(self, slot: str = "main") -> BuildStats:
-        self.bridge.call("undo", {"slot": slot})
+        if hasattr(self.bridge, "undo_slot"):
+            self.bridge.undo_slot(slot)
+        else:
+            self.bridge.call("undo", {"slot": slot})
         return self.get_stats(slot=slot)
 
     def redo(self, slot: str = "main") -> BuildStats:
-        self.bridge.call("redo", {"slot": slot})
+        if hasattr(self.bridge, "redo_slot"):
+            self.bridge.redo_slot(slot)
+        else:
+            self.bridge.call("redo", {"slot": slot})
         return self.get_stats(slot=slot)
 
     def _fetch_pobbin_code(self, url: str) -> str:
@@ -346,7 +496,7 @@ class BuildService:
         import tempfile
 
         from poe2brain.ninja.service import NinjaBuildsService
-        from poe2brain.ninja.xml_inspector import decode_pob2_code_to_xml
+        from poe2brain.pob.arguments import decode_pob2_code_to_xml
 
         is_mocked = self.http_client._sync_transport is not None
         if is_mocked:
@@ -362,6 +512,83 @@ class BuildService:
             imp = ninja_svc.fetch_character(url, load_into_pob=False)
         return decode_pob2_code_to_xml(imp.pob_code), imp.character
 
+    @staticmethod
+    def _normalize_ggg_build_json(raw_json: str) -> str:
+        """Normalize localized ascendancy/class/gem names in a GGG `.build` JSON payload."""
+        import json
+
+        try:
+            doc = json.loads(raw_json)
+        except (json.JSONDecodeError, TypeError):
+            return raw_json
+        if not isinstance(doc, dict):
+            return raw_json
+
+        changed = False
+        from poe2brain.i18n.resolver import resolve_entity
+
+        asc = doc.get("ascendancy")
+        if isinstance(asc, str) and asc.strip() and not asc.strip().isascii():
+            resolved_asc = resolve_entity(asc.strip(), category="ascendancy")
+            if not resolved_asc:
+                try:
+                    from poe2brain.knowledge.meta import MetaService
+
+                    ins = MetaService().inspect_ascendancy(asc.strip())
+                    if ins.primary is not None:
+                        resolved_asc = ins.primary.name
+                except Exception:
+                    resolved_asc = None
+            if resolved_asc:
+                doc["ascendancy"] = resolved_asc
+                changed = True
+
+        cls_val = doc.get("class")
+        if isinstance(cls_val, str) and cls_val.strip() and not cls_val.strip().isascii():
+            resolved_cls = resolve_entity(cls_val.strip(), category="class")
+            if resolved_cls:
+                doc["class"] = resolved_cls
+                changed = True
+
+        def _norm_gem_id(val: Any) -> Any:
+            if not isinstance(val, str):
+                return val
+            s = val.strip()
+            if not s or s.startswith("Metadata/") or s.isascii():
+                return val
+            resolved = resolve_entity(s, category="skill")
+            return resolved or val
+
+        skills = doc.get("skills")
+        if isinstance(skills, list):
+            for sk in skills:
+                if not isinstance(sk, dict):
+                    continue
+                for key in ("id", "skill"):
+                    if key in sk:
+                        new_val = _norm_gem_id(sk[key])
+                        if new_val != sk[key]:
+                            sk[key] = new_val
+                            changed = True
+                for sup_key in ("support_skills", "supports"):
+                    sups = sk.get(sup_key)
+                    if isinstance(sups, list):
+                        for idx, sup in enumerate(sups):
+                            if isinstance(sup, str):
+                                new_sup = _norm_gem_id(sup)
+                                if new_sup != sup:
+                                    sups[idx] = new_sup
+                                    changed = True
+                            elif isinstance(sup, dict):
+                                for k2 in ("id", "skill"):
+                                    if k2 in sup:
+                                        new_sup = _norm_gem_id(sup[k2])
+                                        if new_sup != sup[k2]:
+                                            sup[k2] = new_sup
+                                            changed = True
+
+        return json.dumps(doc, ensure_ascii=False) if changed else raw_json
+
     def load_build(
         self,
         source: str | Path,
@@ -371,45 +598,34 @@ class BuildService:
         level: int | None = None,
         skill_group: int | None = None,
     ) -> BuildStats:
-        text: str
-        inferred_name = name
-        if isinstance(source, Path):
-            if not source.is_file():
-                raise FileNotFoundError(f"Build file does not exist: {source}")
-            text = source.read_text(encoding="utf-8")
-            inferred_name = inferred_name or source.stem
-        else:
-            raw_str = str(source).strip()
-            if not raw_str:
-                raise ValueError("Build source cannot be empty")
+        text, inferred_name = resolve_build_input(source)
+        if text.lower().startswith(("https://", "http://")) or _is_wegame_share_url(text):
+            raw_str = text
             if _POBBIN_URL_RE.match(raw_str):
                 text = self._fetch_pobbin_code(raw_str)
-            elif raw_str.lower().startswith(("https://", "http://")) or _is_wegame_share_url(
-                raw_str
-            ):
-                text, char_name = self._fetch_remote_poe2_build_xml(raw_str)
-                inferred_name = inferred_name or char_name
-            elif (p := build_input_file(raw_str)) is not None:
-                text = p.read_text(encoding="utf-8")
-                inferred_name = inferred_name or p.stem
             else:
-                text = raw_str
+                from poe2brain.pob.guide_importers import import_guide_url, is_supported_guide_url
 
-        stripped = text.strip()
+                if is_supported_guide_url(raw_str):
+                    guide_res = import_guide_url(raw_str, http_client=self.http_client)
+                    text, inferred_name = guide_res.pob_xml, guide_res.build_name
+                else:
+                    text, inferred_name = self._fetch_remote_poe2_build_xml(raw_str)
+            text = normalize_build_text(text)
+
+        self._sync_bridge_patch_overlay(slot=slot)
         params: dict[str, Any] = {"slot": slot}
         if skill_group is not None:
             params["skillGroup"] = skill_group
-        if stripped.startswith("{"):
-            params["json"] = stripped
+        if text.startswith("{"):
+            params["json"] = self._normalize_ggg_build_json(text)
             if level is not None:
                 params["level"] = level
             self.bridge.call("load_ggg_build", params)
         else:
-            from poe2brain.ninja.xml_inspector import decode_pob2_code_to_xml
-            from poe2brain.pob.cn import normalize_export_item_modifiers
-
-            xml = normalize_export_item_modifiers(decode_pob2_code_to_xml(stripped))
-            self.bridge.call("load_build_xml", {**params, "xml": xml, "name": inferred_name})
+            self.bridge.call(
+                "load_build_xml", {**params, "xml": text, "name": name or inferred_name}
+            )
         return self.get_stats(slot=slot)
 
     def import_ggg_character_json(
@@ -420,7 +636,25 @@ class BuildService:
         name: str | None = None,
     ) -> BuildStats:
         """Import official GGG OAuth `/character/poe2/{name}` JSON via PoB2 ImportTab."""
+        self._sync_bridge_patch_overlay(slot=slot)
+        from poe2brain.i18n.catalog import get_locale_catalog
+        from poe2brain.pob.wegame import _WEGAME_QUEST_PASSIVES_BY_HASH, _quest_config_inputs
+
         params: dict[str, Any] = {"slot": slot, "characterJson": character_json}
+        document = json.loads(character_json)
+        passives = document.get("character", document).get("passives", {})
+        if passives.get("quest_stats"):
+            confirmed = {
+                q.config_var
+                for node in passives.get("hashes", [])
+                if (q := _WEGAME_QUEST_PASSIVES_BY_HASH.get(node))
+            }
+            inputs, _ = _quest_config_inputs(
+                passives["quest_stats"], get_locale_catalog().quests, confirmed_vars=confirmed
+            )
+            params["questInputs"] = {
+                key: value == "true" if kind == "boolean" else value for key, kind, value in inputs
+            }
         if name is not None:
             params["name"] = name
         self.bridge.call("import_ggg_character_json", params)
@@ -430,29 +664,103 @@ class BuildService:
         self,
         slot: str = "main",
         *,
-        fmt: Literal["code", "xml", "ggg_json"] = "code",
+        fmt: Literal[
+            "code", "xml", "ggg_json", "ggg_build_pack", "leveling_order", "learning_html"
+        ] = "code",
         name: str | None = None,
         author: str | None = None,
     ) -> str:
         if fmt == "code":
+            self.last_export_warnings = []
+            self.last_export_diagnostics = None
             res = self.bridge.call("export_build_code", {"slot": slot})
             return str(res["code"])
         if fmt == "xml":
+            self.last_export_warnings = []
+            self.last_export_diagnostics = None
             res = self.bridge.call("export_build_xml", {"slot": slot})
             return str(res["xml"])
-        if fmt == "ggg_json":
+        if fmt in ("ggg_json", "ggg_build", "build", ".build"):
             params: dict[str, Any] = {"slot": slot}
             if name is not None:
                 params["name"] = name
             if author is not None:
                 params["author"] = author
             res = self.bridge.call("export_ggg_build", params)
+            self.last_export_warnings = [str(w) for w in (res.get("warnings") or []) if w]
+            diag = res.get("diagnostics")
+            self.last_export_diagnostics = dict(diag) if isinstance(diag, Mapping) else None
             return str(res["json"])
+        if fmt == "leveling_order":
+            import json
+
+            from poe2brain.pob.leveling_pack import build_leveling_order
+
+            self.last_export_warnings = []
+            self.last_export_diagnostics = None
+            return json.dumps(build_leveling_order(self, slot), indent=2)
+        if fmt in ("ggg_build_pack", "learning_html"):
+            import json
+
+            from poe2brain.knowledge.tree import load_passive_tree_from_sqlite
+            from poe2brain.pob.leveling_pack import build_ggg_milestone_pack
+
+            params_pack: dict[str, Any] = {"slot": slot}
+            if name is not None:
+                params_pack["name"] = name
+            if author is not None:
+                params_pack["author"] = author
+            res = self.bridge.call("export_ggg_build", params_pack)
+            self.last_export_warnings = [str(w) for w in (res.get("warnings") or []) if w]
+            diag = res.get("diagnostics")
+            self.last_export_diagnostics = dict(diag) if isinstance(diag, Mapping) else None
+            base_doc = json.loads(str(res["json"]))
+            summary = self.bridge.call(
+                "get_build_summary", {"slot": slot, "includeItemRaw": fmt == "learning_html"}
+            )
+            char = summary.get("character") if isinstance(summary.get("character"), Mapping) else {}
+            class_name = str(char.get("className") or "")
+            tree = None
+            try:
+                tree = load_passive_tree_from_sqlite()
+            except Exception:
+                tree = None
+            pack = build_ggg_milestone_pack(base_doc, class_name=class_name, tree=tree)
+            if fmt == "learning_html":
+                from poe2brain.pob.learning_html import grade_gear, render_learning_html
+
+                return render_learning_html(
+                    self.audit_build(slot=slot), summary, grade_gear(summary["items"]), pack
+                )
+            return json.dumps(pack, indent=2)
         raise ValueError(
-            f"Unsupported export format {fmt!r} (expected 'code', 'xml', or 'ggg_json')"
+            f"Unsupported export format {fmt!r} "
+            "(expected code, xml, ggg_json, ggg_build_pack, leveling_order, learning_html)"
         )
 
+    def set_patch_overlay(
+        self,
+        mode: Literal["off", "1.0", "auto"] | bool,
+        *,
+        slot: str = "main",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Set PoB2 Lua patch overlay mode ('off', '1.0', or 'auto')."""
+        if hasattr(self.bridge, "set_patch_overlay"):
+            return self.bridge.set_patch_overlay(mode, slot=slot, force_refresh=force_refresh)
+        return dict(
+            self.bridge.call(
+                "set_patch_overlay",
+                {"slot": slot, "mode": mode, "forceRefresh": force_refresh},
+            )
+        )
+
+    def _sync_bridge_patch_overlay(self, *, slot: str = "main") -> None:
+        if hasattr(self.bridge, "sync_patch_overlay"):
+            self.bridge.sync_patch_overlay(slot=slot)
+
     def get_stats(self, slot: str = "main") -> BuildStats:
+        self._sync_bridge_patch_overlay(slot=slot)
         summary = self.bridge.call("get_build_summary", {"slot": slot, "includeItemRaw": False})
         return _to_build_stats(
             summary.get("stats") or {},
@@ -461,6 +769,9 @@ class BuildService:
             tree=summary.get("tree"),
             config=summary.get("config"),
             items=summary.get("items"),
+            unmodeled_1_0_elements=summary.get("unmodeled10Elements"),
+            renamed_gems_1_0=summary.get("renamedGems10"),
+            quality_clamped_items=summary.get("qualityClampedItems"),
         )
 
     def inspect_build(
@@ -468,11 +779,21 @@ class BuildService:
         slot: str = "main",
         *,
         include_item_raw: bool = False,
+        diagnose: bool = False,
     ) -> dict[str, Any]:
-        raw = self.bridge.call(
-            "get_build_summary",
-            {"slot": slot, "includeItemRaw": include_item_raw},
-        )
+        self._sync_bridge_patch_overlay(slot=slot)
+        params = {"slot": slot, "includeItemRaw": include_item_raw}
+        if diagnose:
+            params.update(includeWeaponSwap=True, includeItemRaw=True, diagnose=True)
+        raw = self.bridge.call("get_build_summary", params)
+        if diagnose and (
+            "unparsedModifiers" not in raw
+            or any("validForSlot" not in item for item in raw["items"])
+        ):
+            raise Pob2BridgeError(
+                "This PoB2 daemon needs an update. Save open builds and restart the daemon "
+                "connected to this studio (POE2BRAIN_POB_SOCKET if set), then reopen the studio."
+            )
         typed_stats = _to_build_stats(
             raw.get("stats") or {},
             character=raw.get("character"),
@@ -480,26 +801,40 @@ class BuildService:
             tree=raw.get("tree"),
             config=raw.get("config"),
             items=raw.get("items"),
+            unmodeled_1_0_elements=raw.get("unmodeled10Elements"),
+            renamed_gems_1_0=raw.get("renamedGems10"),
+            quality_clamped_items=raw.get("qualityClampedItems"),
         )
         return {
             "slot": raw.get("slot", slot),
             "rev": raw.get("rev", 1),
+            "patch_overlay": raw.get("patchOverlay", "1.0"),
             "character": raw.get("character") or {},
             "stats": typed_stats,
             "raw_pob_stats": raw.get("stats") or {},
+            **(
+                {"weapon_swap": raw.get("weaponSwap") or {}, "unparsed": raw["unparsedModifiers"]}
+                if diagnose
+                else {}
+            ),
             "skills": raw.get("skills") or {},
             "tree": raw.get("tree") or {},
             "items": raw.get("items") or [],
             "config": raw.get("config") or {},
+            "unmodeled_1_0_elements": list(raw.get("unmodeled10Elements") or []),
+            "renamed_gems_1_0": list(raw.get("renamedGems10") or []),
+            "quality_clamped_items": list(raw.get("qualityClampedItems") or []),
         }
 
     def ablate_build(
         self,
         slot: str = "main",
         *,
-        kind: Literal["all", "node", "gem", "item", "config"] = "all",
+        kind: Literal["all", "node", "gem", "item", "config", "affix"] = "all",
         top_k: int = 12,
         max_candidates_per_kind: int = 10,
+        equip_slot: str | None = None,
+        pairs: int = 0,
     ) -> Any:
         from poe2brain.pob.ablate import ablate_build as _ablate_build
 
@@ -509,6 +844,8 @@ class BuildService:
             kind=kind,
             top_k=top_k,
             max_candidates_per_kind=max_candidates_per_kind,
+            equip_slot=equip_slot,
+            pairs=pairs,
         )
 
     def list_classes(self) -> list[dict[str, Any]]:
@@ -540,6 +877,7 @@ class BuildService:
         slot: str = "main",
         active: bool | None = None,
     ) -> BuildStats:
+        self._push_undo_snapshot(slot)
         params: dict[str, Any] = {"slot": slot, "itemText": item_text}
         if target_slot is not None:
             params["targetSlot"] = target_slot
@@ -548,7 +886,36 @@ class BuildService:
         self.bridge.call("equip_item", params)
         return self.get_stats(slot=slot)
 
+    def measure_item_combination(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        slot: str = "main",
+    ) -> dict[str, Any]:
+        """Equip `[{slot, itemText}]` together in one PoB2 refresh and restore `slot` afterwards.
+
+        Returns `{stats, character, ...}` for the combined loadout, or `{rejection}` when an
+        item cannot be equipped (level requirement, incompatible or inactive slot) or two items
+        target the same slot (`duplicate_slot`; PoB2 would silently keep only the last one).
+        """
+        targets = [it["slot"] for it in items]
+        if len(set(targets)) != len(targets):
+            return {"rejection": "duplicate_slot"}
+        return dict(
+            self.bridge.call(
+                "measure_budget_combination",
+                {
+                    "slot": slot,
+                    "items": [
+                        {"slot": it["slot"], "itemText": it["itemText"], "requiredLevel": 0}
+                        for it in items
+                    ],
+                },
+            )
+        )
+
     def unequip_item(self, target_slot: str, *, slot: str = "main") -> BuildStats:
+        self._push_undo_snapshot(slot)
         self.bridge.call("unequip_item", {"slot": slot, "targetSlot": target_slot})
         return self.get_stats(slot=slot)
 
@@ -577,6 +944,7 @@ class BuildService:
             params["label"] = label
         if slot_name is not None:
             params["slotName"] = slot_name
+        self._push_undo_snapshot(slot)
         self.bridge.call("paste_socket_group", params)
         return self.get_stats(slot=slot)
 
@@ -589,12 +957,20 @@ class BuildService:
         include_lineage: bool = True,
         rank_by_dps: bool = False,
         top_n: int | None = None,
+        include_unobtainable: bool = False,
     ) -> list[dict[str, Any]]:
+        from poe2brain.pob.audit_patch_rules import _POB2_1_0_REMOVED_SUPPORTS
+
         params: dict[str, Any] = {
             "slot": slot,
             "includeLineage": include_lineage,
             "rankByDps": rank_by_dps,
         }
+        if include_unobtainable:
+            params["includeRemoved10"] = True
+            params["includeUnobtainable"] = True
+        else:
+            params["excludeGems"] = sorted(_POB2_1_0_REMOVED_SUPPORTS)
         if group_index is not None:
             params["groupIndex"] = int(group_index)
         if tier is not None:
@@ -630,9 +1006,21 @@ class BuildService:
         dewater: bool = False,
     ) -> BuildSlotComparison:
         """Compare two loaded PoB2 slots (e.g. early league vs current) across stats, gear,
-        skills/supports, passives/keystones, and exact PoE2 0.5.5 Gold respec cost.
+        skills/supports, passives/keystones, and exact PoE2 Gold respec cost.
         """
         return _compare_slots(self, slot_a, slot_b, dewater=dewater)
+
+    def compare_target_checklist(
+        self,
+        slot_a: str,
+        slot_b: str | GuideTextSpec,
+        *,
+        dewater: bool = False,
+    ) -> dict[str, Any]:
+        """Guide-vs-Character target stat coverage, hard warnings, config diff, & mutation ROI."""
+        from poe2brain.pob.upgrades import build_target_checklist
+
+        return build_target_checklist(self, slot_a, slot_b, dewater=dewater)
 
     def set_config(
         self,
@@ -642,6 +1030,7 @@ class BuildService:
         reset_keys: Sequence[str] | None = None,
         slot: str = "main",
     ) -> BuildStats:
+        self._push_undo_snapshot(slot)
         params: dict[str, Any] = {"slot": slot}
         if values is not None:
             params["values"] = dict(values)
@@ -658,14 +1047,18 @@ class BuildService:
         *,
         slot: str = "main",
         connect_path: bool = True,
+        weapon_set: int | None = None,
     ) -> BuildStats:
+        self._push_undo_snapshot(slot)
         self.bridge.call(
             "alloc_nodes",
-            {"slot": slot, "nodeIds": [int(n) for n in node_ids], "connectPath": connect_path},
+            {"slot": slot, "nodeIds": [int(n) for n in node_ids], "connectPath": connect_path,
+             **({"weaponSet": weapon_set} if weapon_set is not None else {})},
         )
         return self.get_stats(slot=slot)
 
     def dealloc_passive_nodes(self, node_ids: Sequence[int], *, slot: str = "main") -> BuildStats:
+        self._push_undo_snapshot(slot)
         self.bridge.call(
             "dealloc_nodes",
             {"slot": slot, "nodeIds": [int(n) for n in node_ids]},
@@ -693,13 +1086,33 @@ class BuildService:
         apply_dewater: bool = False,
         keep: Sequence[str] | None = None,
         skill_group: int | None = None,
+        overcap_target: int = 30,
+        lang: str | None = None,
     ) -> DewateredAudit:
+        self._sync_bridge_patch_overlay(slot=slot)
+        if (
+            not apply_dewater
+            and keep is None
+            and skill_group is None
+            and self._scoped_dewatered_stats is not None
+            and slot in self._scoped_dewatered_stats
+        ):
+            cached_st = self._scoped_dewatered_stats[slot]
+            return DewateredAudit(
+                slot_name=slot,
+                raw_stats=cached_st,
+                sustainable_pinnacle_stats=cached_st,
+            )
+        if apply_dewater:
+            self._push_undo_snapshot(slot)
         return _audit_build(
             self,
             slot=slot,
             apply_dewater=apply_dewater,
             keep=keep,
             skill_group=skill_group,
+            overcap_target=overcap_target,
+            lang=lang,
         )
 
     def audit_hc_rip_risks(
@@ -708,15 +1121,21 @@ class BuildService:
         *,
         apply_dewater: bool = False,
         top_defensive_nodes: int = 5,
+        overcap_target: int = 30,
+        lang: str | None = None,
     ) -> HcRipAuditReport:
         """Run a Hardcore Pinnacle Boss (Arbiter/Xesht) survivability, ES-bypass, Chaos 2x ES,
         Max-Hit, and Gold-respec defensive audit on `slot`.
         """
+        if apply_dewater:
+            self._push_undo_snapshot(slot)
         return _audit_hc_rip_risks(
             self,
             slot=slot,
             apply_dewater=apply_dewater,
             top_defensive_nodes=top_defensive_nodes,
+            overcap_target=overcap_target,
+            lang=lang,
         )
 
     def diff_item(
@@ -784,6 +1203,50 @@ class BuildService:
             budget_points=budget_points,
         )
 
+    def _search_tree_nodes(
+        self,
+        *,
+        slot: str = "main",
+        class_region: str | None = None,
+        reachable_within: int | None = None,
+        path_to: str | int | None = None,
+        top_n: int = 8,
+    ) -> dict[str, Any]:
+        """Search the active tree and resolve a path before limiting displayed matches."""
+        target = str(path_to).strip() if path_to is not None else ""
+        target_id = int(target) if target.isdecimal() else None
+        nodes = _search_passive_region(
+            self,
+            query=target if target_id is None else "",
+            slot=slot,
+            class_region=class_region,
+            reachable_within=reachable_within,
+        )
+        result: dict[str, Any] = {
+            "mode": "search",
+            "slot": slot,
+            "class_region": class_region,
+            "reachable_within": reachable_within,
+        }
+        if path_to is not None:
+            if target_id is not None:
+                nodes = [n for n in nodes if n.node_id == target_id]
+            else:
+                nodes = [n for n in nodes if n.name.casefold() == target.casefold()]
+            if not nodes:
+                raise ValueError(f"No passive matching {path_to!r} in this region and range.")
+            if len(nodes) > 1:
+                ids = ", ".join(str(n.node_id) for n in nodes)
+                raise ValueError(f"Multiple passives named {target!r}. Use a node ID from {ids}.")
+            result.update(path_to_node(self, nodes[0].node_id, slot=slot))
+
+        result["total_matches"] = len(nodes)
+        result["matches"] = [
+            {"node_id": n.node_id, "name": n.name, "node_type": n.node_type, "stats": list(n.stats)}
+            for n in nodes[:top_n]
+        ]
+        return result
+
     def diff_passive_nodes(
         self,
         *,
@@ -792,6 +1255,7 @@ class BuildService:
         slot: str = "main",
         include_path: bool = False,
         include_dependents: bool = False,
+        extra_fields: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return _diff_passive_nodes(
             self,
@@ -800,6 +1264,7 @@ class BuildService:
             slot=slot,
             include_path=include_path,
             include_dependents=include_dependents,
+            extra_fields=extra_fields,
         )
 
     def slot_resistance_floors(self, target_slot: str, *, build_slot: str) -> dict[str, int]:
@@ -818,7 +1283,7 @@ class BuildService:
         min_rune_sockets: int = 0,
         top_n: int = 35,
     ) -> SlotStatWeights:
-        return _compute_slot_trade_weights(
+        result = _compute_slot_trade_weights(
             self,
             slot_name,
             build_slot=build_slot,
@@ -829,6 +1294,15 @@ class BuildService:
             min_rune_sockets=min_rune_sockets,
             top_n=top_n,
         )
+        if not self._in_live_slot_upgrades:
+            weighted = _build_trade2_weighted_filter(
+                result,
+                league=league,
+                securable_only=securable_only,
+            )
+            if weighted:
+                result.trade2_weighted_filter = weighted
+        return result
 
     def _resolve_currency_to_exalted(
         self, currency: str, amount: float, league: str
@@ -852,25 +1326,36 @@ class BuildService:
         min_rune_sockets: int = 0,
         candidate_limit: int = 10,
         sort_by_value: bool = False,
+        sort: str | None = None,
         normalize_craft_topoff: bool = True,
+        include_unfinished: bool = False,
+        include_semi_finished: bool = False,
         pob_lock: Any | None = None,
     ) -> LiveSlotUpgradeReport:
-        return _find_live_slot_upgrades(
-            self,
-            slot_name,
-            build_slot=build_slot,
-            metric=metric,
-            league=league,
-            max_price_exalted=max_price_exalted,
-            min_spirit=min_spirit,
-            stat_filters=stat_filters,
-            securable_only=securable_only,
-            min_rune_sockets=min_rune_sockets,
-            candidate_limit=candidate_limit,
-            sort_by_value=sort_by_value,
-            normalize_craft_topoff=normalize_craft_topoff,
-            pob_lock=pob_lock,
-        )
+        prev_flag = self._in_live_slot_upgrades
+        self._in_live_slot_upgrades = True
+        try:
+            return _find_live_slot_upgrades(
+                self,
+                slot_name,
+                build_slot=build_slot,
+                metric=metric,
+                league=league,
+                max_price_exalted=max_price_exalted,
+                min_spirit=min_spirit,
+                stat_filters=stat_filters,
+                securable_only=securable_only,
+                min_rune_sockets=min_rune_sockets,
+                candidate_limit=candidate_limit,
+                sort_by_value=sort_by_value,
+                sort=sort,
+                normalize_craft_topoff=normalize_craft_topoff,
+                include_semi_finished=include_semi_finished,
+                include_unfinished=include_unfinished,
+                pob_lock=pob_lock,
+            )
+        finally:
+            self._in_live_slot_upgrades = prev_flag
 
     def explain_calc(
         self,
@@ -904,8 +1389,10 @@ class BuildService:
         include_lineage: bool = True,
         exclude_lineage_conflicts: bool = False,
         top_n: int = 15,
+        check_support: str | None = None,
+        check_only: bool = False,
     ) -> SupportGemRankingReport:
-        """Rank every compatible PoE2 0.5.5 Support Gem (Tier I-III + Lineage) for `group_index`,
+        """Rank every compatible PoE2 Support Gem (Tier I-III + Lineage) for `group_index`,
         returning DPS/EHP deltas alongside Mana sustain, Spirit reservation, and Lineage conflicts.
         """
         return _rank_support_gems(
@@ -919,6 +1406,8 @@ class BuildService:
             max_tier=max_tier,
             include_lineage=include_lineage,
             exclude_lineage_conflicts=exclude_lineage_conflicts,
+            check_support=check_support,
+            check_only=check_only,
             top_n=top_n,
         )
 
@@ -952,16 +1441,22 @@ class BuildService:
         add_mod_lines: Sequence[str] | None = None,
         remove_mod_substrings: Sequence[str] | None = None,
         set_quality: int | None = None,
+        main_skill_group: int | None = None,
+        main_active_skill: int | None = None,
+        gem_edits: Sequence[GemEdit] | None = None,
         alloc_node_ids: Sequence[int] | None = None,
         dealloc_node_ids: Sequence[int] | None = None,
         set_config: Mapping[str, Any] | None = None,
+        level: int | None = None,
         borrow_from_slot: str | None = None,
         borrow_slots: Sequence[str] | None = None,
         borrow_main_skill: bool = False,
         include_scenario_matrix: bool = False,
         apply: bool = False,
-    ) -> WhatIfReport:
+    ) -> WhatIfSimulationReport:
         """Run an atomic, rollback-safe multi-mutation PoB2 sandbox on `slot`:
+        - Character level overrides (`level=1..100`)
+        - Ordered gem edits by 1-based skill group and exact name (`gem_edits`)
         - In-place item mod surgery (`edit_slot` + `add_mod_lines` / `remove_mod_substrings`)
         - Direct multi-slot item swaps (`equip_items`)
         - Isolated piece attribution and combined effects when borrowing from `borrow_from_slot`
@@ -977,14 +1472,53 @@ class BuildService:
             add_mod_lines=add_mod_lines,
             remove_mod_substrings=remove_mod_substrings,
             set_quality=set_quality,
+            main_skill_group=main_skill_group,
+            main_active_skill=main_active_skill,
+            gem_edits=gem_edits,
             alloc_node_ids=alloc_node_ids,
             dealloc_node_ids=dealloc_node_ids,
             set_config=set_config,
+            level=level,
             borrow_from_slot=borrow_from_slot,
             borrow_slots=borrow_slots,
             borrow_main_skill=borrow_main_skill,
             include_scenario_matrix=include_scenario_matrix,
             apply=apply,
+        )
+
+    def _verify_expectation(
+        self,
+        *,
+        expect: str,
+        metric: str = "dps",
+        slot: str = "main",
+        tolerance_pct: float = 0.05,
+        equip_items: Mapping[str, str] | None = None,
+        edit_slot: str | None = None,
+        add_mod_lines: Sequence[str] | None = None,
+        remove_mod_substrings: Sequence[str] | None = None,
+        set_quality: int | None = None,
+        alloc_node_ids: Sequence[int] | None = None,
+        dealloc_node_ids: Sequence[int] | None = None,
+        set_config: Mapping[str, Any] | None = None,
+        level: int | None = None,
+    ) -> VerifyExpectationReport:
+        """Run a non-destructive CoW `what-if` and verify directional change (`up|down|flat`)."""
+        return _verify_expectation(
+            self,
+            expect=expect,
+            metric=metric,
+            slot=slot,
+            tolerance_pct=tolerance_pct,
+            equip_items=equip_items,
+            edit_slot=edit_slot,
+            add_mod_lines=add_mod_lines,
+            remove_mod_substrings=remove_mod_substrings,
+            set_quality=set_quality,
+            alloc_node_ids=alloc_node_ids,
+            dealloc_node_ids=dealloc_node_ids,
+            set_config=set_config,
+            level=level,
         )
 
     def find_megalomaniac_upgrades(
@@ -1020,6 +1554,7 @@ class BuildService:
         max_budget_exalted: float | None = None,
         league: str = DEFAULT_LEAGUE,
         offline_prices: bool = False,
+        equip_slot: str | None = None,
     ) -> RuneOptimizationReport:
         """Solve Resist Tetris & optimal Armour/Weapon Rune/Soul Core socket allocation in PoB2."""
         return _optimize_rune_sockets(
@@ -1029,6 +1564,7 @@ class BuildService:
             max_budget_exalted=max_budget_exalted,
             league=league,
             offline_prices=offline_prices,
+            equip_slot=equip_slot,
             rewrite_item_runes=_rewrite_item_runes,
         )
 
@@ -1041,8 +1577,11 @@ class BuildService:
         attr_buffer: int = 0,
         max_passive_points: int = 3,
         verify_in_pob: bool = True,
+        apply: bool = False,
     ) -> GapFixReport:
         """Solve resistance and attribute deficits via zero-buy quests, runes, catalysts, nodes."""
+        if apply:
+            self._push_undo_snapshot(slot)
         return _fix_build_gaps(
             self,
             slot=slot,
@@ -1051,6 +1590,7 @@ class BuildService:
             attr_buffer=attr_buffer,
             max_passive_points=max_passive_points,
             verify_in_pob=verify_in_pob,
+            apply=apply,
         )
 
     def optimize_spirit(
@@ -1063,8 +1603,9 @@ class BuildService:
         exclude_skills: Sequence[str] | None = None,
         candidate_skills: Sequence[str] | None = None,
         objective: SpiritObjective = "balanced",
+        apply: bool = False,
     ) -> SpiritOptimizationReport:
-        """Audit Weapon Set 1/2 Spirit pools and solve exact 0/1 knapsack reservations."""
+        """Audit Weapon Set 1/2/3 Spirit pools and solve exact 0/1 knapsack reservations."""
         return _optimize_spirit_reservations(
             self,
             slot=slot,
@@ -1074,6 +1615,7 @@ class BuildService:
             exclude_skills=exclude_skills,
             candidate_skills=candidate_skills,
             objective=objective,
+            apply=apply,
         )
 
     def rank_passive_wheels(
@@ -1120,7 +1662,7 @@ class BuildService:
         *,
         tree_path: Path | str | None = None,
     ) -> WeaponSetTreeReport:
-        """Audit Weapon Set 1/2 passive split, skill bindings, and 24-point capacity."""
+        """Audit Weapon Set 1/2/3 passive split, skill bindings, and point capacity."""
         return _analyze_weapon_set_tree(
             self,
             slot=slot,
@@ -1143,7 +1685,7 @@ def _close_default_build_service() -> None:
     if _DEFAULT_SERVICE is not None:
         try:
             _DEFAULT_SERVICE.close()
-        except Exception:
+        except (Pob2BridgeError, OSError, RuntimeError, ValueError):
             pass
         _DEFAULT_SERVICE = None
     close_default_pob2_bridge()

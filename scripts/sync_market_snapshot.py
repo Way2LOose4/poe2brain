@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
-"""Hourly PoE2 market, boss-EV, and NeverSink filter bundle publisher for GitHub Actions.
+"""6-hourly PoE2 market, boss-EV, and NeverSink filter bundle publisher for GitHub Actions.
 
 Implements `poe.ninja/docs/api`'s backend-proxy caching guideline: aggregates all 14
 PoE2 `exchange/current/overview` categories + all 9 `stash/current/item/overview`
 categories + `api.poe2scout.com` + optional GGG OAuth `currency-exchange` + validated
-`NeverSink-Filter-for-PoE2` base filters once per hour on GitHub Actions, publishing a
+`NeverSink-Filter-for-PoE2` base filters every 6 hours on GitHub Actions, publishing a
 compact SHA256-verified bundle to the rolling `market-data` Release (and CN GitCode
 Releases) so end-user CLI/MCP installations and `poe2brain.clifan.com` read a single
 cached snapshot with zero per-user API fan-out or Cloudflare friction.
@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
-import io
 import json
 import os
 import sys
@@ -26,6 +24,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+from snapshot_io import write_gzip_json
 
 from poe2brain.config import (
     DEFAULT_LEAGUE,
@@ -42,22 +42,11 @@ from poe2brain.filters.neversink import (
 from poe2brain.http import Poe2HttpClient
 from poe2brain.ninja.store import normalize_league_slug, utc_now_iso
 from poe2brain.trade.economy import (
+    POE2SCOUT_UNIQUE_CATEGORIES,
     POENINJA_EXCHANGE_TYPES,
     POENINJA_STASH_ITEM_TYPES,
     EconomyService,
-    export_snapshot_dict,
 )
-
-
-def _write_deterministic_gzip_json(path: Path, payload: Mapping[str, Any]) -> str:
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=9, mtime=0) as gz:
-        gz.write(raw_json)
-    blob = buf.getvalue()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(blob)
-    return hashlib.sha256(blob).hexdigest()
 
 
 def discover_active_economy_leagues(
@@ -247,6 +236,35 @@ def _build_web_economy_payload(
     }
 
 
+def _daily_summary(exported: dict[str, Any]) -> dict[str, Any]:
+    quoted = [e for e in exported["entries"] if e["quote"] is not None]
+    currencies = sorted(
+        (e for e in quoted if e["category"] == "currency"),
+        key=lambda e: (
+            e["id"] in {"divine", "chaos", "exalted"},
+            e["volume_divine"] or 0,
+            e["quote"]["exalted"],
+        ),
+        reverse=True,
+    )
+    uniques = sorted(
+        (e for e in quoted if e["category"] in POE2SCOUT_UNIQUE_CATEGORIES),
+        key=lambda e: e["quote"]["exalted"],
+        reverse=True,
+    )
+    return {
+        "updated_at": exported["updated_at"],
+        "prices": {
+            e["id"]: {
+                "name": e["name"],
+                "category": e["category"],
+                "exalted": e["quote"]["exalted"],
+            }
+            for e in currencies[:40] + uniques[:40]
+        },
+    }
+
+
 def sync_market_snapshot(
     *,
     out_dir: Path,
@@ -255,6 +273,12 @@ def sync_market_snapshot(
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     updated_at = utc_now_iso()
+    archive_path = out_dir / "economy_archive.json.gz"
+    archive = (
+        json.loads(gzip.decompress(archive_path.read_bytes()))
+        if archive_path.exists()
+        else {"schema_version": 1, "leagues": {}}
+    )
     client = Poe2HttpClient(timeout=25.0)
     try:
         league_targets = discover_active_economy_leagues(client, explicit_league=league)
@@ -291,8 +315,10 @@ def sync_market_snapshot(
                         continue
 
                     asset_name = f"economy_{primary_slug}_{mode_tag}.json.gz"
-                    exported = export_snapshot_dict(snap, patch=POE2_PATCH, updated_at=updated_at)
-                    sha = _write_deterministic_gzip_json(out_dir / asset_name, exported)
+                    exported = econ.export_market_slice(snap, updated_at=updated_at)
+                    days = archive["leagues"].setdefault(lg_name, {})
+                    days[updated_at[:10]] = _daily_summary(exported)
+                    sha = write_gzip_json(out_dir / asset_name, exported)
                     manifest_slices.append(
                         {
                             "league": lg_name,
@@ -324,17 +350,14 @@ def sync_market_snapshot(
             json.dumps(web_payload, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
-        print(
-            f"[sync_market_snapshot] Wrote {web_path} "
-            f"({web_path.stat().st_size / 1024:.1f} KB)."
-        )
+        print(f"[sync_market_snapshot] Wrote {web_path} ({web_path.stat().st_size / 1024:.1f} KB).")
 
         neversink_asset: str | None = None
         neversink_sha: str | None = None
         if not skip_neversink:
             ns_bundle = _bundle_neversink_filters(client, updated_at=updated_at)
             neversink_asset = "neversink_filters.json.gz"
-            neversink_sha = _write_deterministic_gzip_json(out_dir / neversink_asset, ns_bundle)
+            neversink_sha = write_gzip_json(out_dir / neversink_asset, ns_bundle)
             print(
                 f"[sync_market_snapshot] Bundled {len(ns_bundle['filters'])} NeverSink filters "
                 f"-> {neversink_asset}."
@@ -345,7 +368,7 @@ def sync_market_snapshot(
         cx_sha: str | None = None
         if cx_digest is not None:
             cx_asset = "ggg_cx_digest.json.gz"
-            cx_sha = _write_deterministic_gzip_json(out_dir / cx_asset, cx_digest)
+            cx_sha = write_gzip_json(out_dir / cx_asset, cx_digest)
             print(f"[sync_market_snapshot] Bundled GGG OAuth currency-exchange -> {cx_asset}.")
 
         manifest: dict[str, Any] = {
@@ -356,6 +379,8 @@ def sync_market_snapshot(
             "default_league_slug": primary_slug,
             "web_economy_asset": "web_economy.json",
             "slices": manifest_slices,
+            "archive_asset": archive_path.name,
+            "archive_sha256": write_gzip_json(archive_path, archive),
         }
         if neversink_asset and neversink_sha:
             manifest["neversink_asset"] = neversink_asset

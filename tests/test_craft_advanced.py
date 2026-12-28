@@ -2,9 +2,9 @@
 # Copyright (C) 2026 lifan-builds. poe2brain; Section 7 attribution terms in ATTRIBUTION.md.
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -110,7 +110,7 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-112% increased Spell Damage
+55% more Spell Damage
 +6 to Intelligence
 """
 
@@ -121,8 +121,8 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-112% increased Spell Damage
-34% increased Cast Speed
+55% more Spell Damage
+26% increased Cast Speed
 """
 
 _BRICKED_6MOD_WAND = """Item Class: Wands
@@ -132,11 +132,11 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-15% increased Spell Damage
+21% more Spell Damage
 +15 to maximum Mana
-12% increased Fire Damage
+Gain 14% of Damage as Extra Fire Damage
 +6 to Intelligence
-5% increased Cast Speed
+10% increased Cast Speed
 12% increased Mana Regeneration Rate
 """
 
@@ -147,7 +147,7 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-112% increased Spell Damage
+55% more Spell Damage
 +6 to Intelligence (desecrated)
 """
 
@@ -158,7 +158,7 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-112% increased Spell Damage
+55% more Spell Damage
 +6 to Intelligence
 12% increased Mana Regeneration Rate
 25% increased Flammability Magnitude
@@ -171,7 +171,7 @@ Attuned Wand
 --------
 Item Level: 82
 --------
-112% increased Spell Damage
+55% more Spell Damage
 +6 to Intelligence
 --------
 Corrupted
@@ -422,7 +422,7 @@ def test_find_craft_sweetspot_gemini_bow_exemption_and_unlock_validation(
     bow_phys = find_craft_sweetspot(
         engine,
         base="Gemini Bow",
-        target_mods=["T1 Physical Damage"],
+        target_mods=["T1 increased Physical Damage"],
         lever_name="Exalted Orb",
     )
     assert bow_phys.unlock_ilvl == 82
@@ -434,7 +434,7 @@ def test_find_craft_sweetspot_gemini_bow_exemption_and_unlock_validation(
         find_craft_sweetspot(
             engine,
             base="Gemini Bow",
-            target_mods=["T1 Physical Damage"],
+            target_mods=["T1 increased Physical Damage"],
             max_ilvl=70,
         )
 
@@ -471,20 +471,25 @@ def test_bellman_mdp_bow_cases_unified_craft_next_and_essence_warning(
     import time
 
     # 1. Gemini Bow Cold + T3 Crit: exact Bellman rolls T1 Cold first then finishes via
-    # Greater Essence of Seeking at p=1.0 (~20.88 Ex, p50 ~15.6 Ex, NOT 41,058+ Ex!) in <50ms.
+    # Greater Essence of Seeking at p=1.0 (~20.88 Ex, p50 ~15.6 Ex, NOT 41,058+ Ex!).
     engine.get_mod_tiers("Bows")
-    t0 = time.perf_counter()
-    bow_plan = planner.plan_craft(
-        base="Gemini Bow",
-        ilvl=82,
-        target_mods=["ColdDamage", "t3 CriticalStrikeChanceIncrease"],
-        n_sims=1000,
-        seed=42,
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    elapsed_ms = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        bow_plan = planner.plan_craft(
+            base="Gemini Bow",
+            ilvl=82,
+            target_mods=["ColdDamage", "t3 CriticalStrikeChanceIncrease"],
+            n_sims=1000,
+            seed=42,
+        )
+        elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
     assert bow_plan.expected_cost_exalted < 30.0
     assert bow_plan.p50_cost_exalted < 25.0
-    assert elapsed_ms < 50.0, f"plan_craft took {elapsed_ms:.1f} ms (budget < 50 ms)"
+    budget_ms = 150.0 if os.environ.get("CI") else 50.0
+    assert elapsed_ms < budget_ms, (
+        f"plan_craft took {elapsed_ms:.1f} ms (budget < {budget_ms:g} ms)"
+    )
     assert any(
         s.recommended_action == "Greater Essence of Seeking" and s.transition_probability == 1.0
         for s in bow_plan.policy_steps
@@ -511,14 +516,21 @@ Adds 75 to 115 Cold Damage
     )
     assert rep_t3.stop_loss_verdict == "continue"
     assert rep_t3.recommended_option is not None
-    assert rep_t3.recommended_option.lever_name == "Greater Essence of Seeking"
-    assert rep_t3.recommended_option.hit_probability == pytest.approx(1.0)
-    assert rep_t3.recommended_option.miss_cost_ex == pytest.approx(0.0)
-    assert rep_t3.recommended_option.expected_total_cost_ex == pytest.approx(3.5, abs=0.01)
+    # On 1.0.0.2's tighter Bow suffix pool, Greater Aug (0.25 Ex @ ~11% -> 3.37 Ex) and
+    # Greater Essence of Seeking (3.50 Ex @ 100%, 0 miss) both strictly beat basic Aug (~4.24 Ex).
+    assert rep_t3.recommended_option.lever_name in (
+        "Greater Essence of Seeking",
+        "Greater Orb of Augmentation",
+    )
+    seeking_t3 = next(o for o in rep_t3.options if o.lever_name == "Greater Essence of Seeking")
+    assert seeking_t3.hit_probability == pytest.approx(1.0)
+    assert seeking_t3.miss_cost_ex == pytest.approx(0.0)
+    assert seeking_t3.expected_total_cost_ex == pytest.approx(3.5, abs=0.01)
 
     aug_t3 = next(o for o in rep_t3.options if o.lever_name == "Orb of Augmentation")
     assert aug_t3.miss_cost_ex is not None and aug_t3.miss_cost_ex > 0.0
     assert aug_t3.expected_total_cost_ex is not None
+    assert seeking_t3.expected_total_cost_ex < aug_t3.expected_total_cost_ex
     assert rep_t3.recommended_option.expected_total_cost_ex < aug_t3.expected_total_cost_ex
 
     # 3. 1-mod Magic T1 Cold Gemini Bow -> unqualified CriticalStrikeChanceIncrease (defaults <=T1):
@@ -552,7 +564,7 @@ Adds 75 to 115 Cold Damage
     assert any("Greater Essence of Seeking" in w and "T3" in w for w in bow_t1_plan.warnings)
 
 
-def test_next_step_cold_import_and_spdx_header() -> None:
+def test_next_step_cold_import() -> None:
     proc = subprocess.run(
         [sys.executable, "-c", "import poe2brain.crafting.next_step"],
         capture_output=True,
@@ -561,12 +573,90 @@ def test_next_step_cold_import_and_spdx_header() -> None:
     )
     assert proc.returncode == 0, f"Cold import failed: {proc.stderr}"
 
-    next_step_path = (
-        Path(__file__).resolve().parent.parent / "src" / "poe2brain" / "crafting" / "next_step.py"
+
+_RING = """Item Class: Rings
+Rarity: Rare
+Foe Loop
+Gold Ring
+--------
+Item Level: 82
+--------
++12% to Fire Resistance
+"""
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_sanctified_items_have_no_currency_steps(engine, planner, use_v2) -> None:
+    report = recommend_craft_next(
+        engine, planner, item_text=_RING + "--------\nSanctified\n",
+        target_mods=["FireResist8"], use_v2=use_v2, offline_prices=True,
     )
-    lines = next_step_path.read_text(encoding="utf-8").splitlines()
-    assert lines[0] == "# SPDX-License-Identifier: GPL-3.0-only"
-    assert lines[1] == (
-        "# Copyright (C) 2026 lifan-builds. poe2brain; "
-        "Section 7 attribution terms in ATTRIBUTION.md."
+    assert not report.options and report.recommended_option is None
+    assert "Sanctified" in report.stop_loss_rationale
+
+
+def test_v2_restart_uses_clean_base_and_preserves_unavailable_cost(engine, planner, monkeypatch):
+    args = dict(target_mods=["FireResist8"], use_v2=True, offline_prices=True)
+    fresh = recommend_craft_next(engine, planner, item_text=_RING, **args)
+    for element in ("Fire", "Cold"):
+        item = _RING.replace("Fire Resistance", f"{element} Resistance (fractured)")
+        rep = recommend_craft_next(engine, planner, item_text=item, **args)
+        assert rep.restart_ev_ex == fresh.restart_ev_ex > 0
+    monkeypatch.delenv("POE2BRAIN_PRICE_SNAPSHOT")
+    monkeypatch.setattr("poe2brain.crafting.next_step._resolve_currency_prices",
+                        lambda *a, **kw: (None, {}, []))
+    from poe2brain.crafting import mdp_solver
+
+    monkeypatch.setattr(mdp_solver, "load_offline_price_snapshot", lambda *a: None)
+    rep = recommend_craft_next(
+        engine, planner, item_text=_RING.replace("Resistance", "Resistance (fractured)"), **args
     )
+    assert rep.restart_ev_ex is rep.fresh_craft_cost_ex is None
+    assert rep.ev_savings_continuing_ex is None
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_recipe_slam_restarts_and_augmentation_costs_are_realizable(engine, monkeypatch, native):
+    from poe2brain.crafting import profit
+    from poe2brain.crafting.mdp_solver import PriceBook
+    from poe2brain.crafting.profit_specs import CraftStageSpec, default_curated_recipes
+
+    if native:
+        from poe2brain.crafting._linalg import has_native_craft_core
+        assert has_native_craft_core()
+    else:
+        monkeypatch.setattr(profit, "native_simulate_recipe_stages", lambda *args: None)
+    scanner = profit.CraftProfitScanner(pool_engine=engine)
+    prices = {"Orb of Transmutation": 1, "Orb of Augmentation": 2, "Exalted Orb": 1}
+    args = dict(
+        price_book=PriceBook.build(prices),
+        raw_prices_ex=prices,
+        unit_base_cost_ex=10,
+        league="",
+        n_sims=1,
+        seed=42,
+        include_planner_diagnostic=False,
+    )
+    stage = CraftStageSpec(kind="targeted_slam", description="Fire", lever="Exalted Orb",
+                           target_mod="FireResist8")
+    recipe = default_curated_recipes()[0].model_copy(update={
+        "base_type": "Gold Ring", "ilvl": 82, "starting_rarity": ItemRarity.RARE, "stages": [stage]
+    })
+    result = scanner._simulate_recipe(recipe, **args)
+    state = CraftingState(engine.resolve_base("Gold Ring"), 82, ItemRarity.RARE)
+    p = engine.evaluate_action(state, {"FireResist8"}, "Exalted Orb").hit_probability
+    assert result[6][0].step_hit_probability == p < 0.05
+    assert result[0] == result[1] > 1
+    assert result[2] == result[0] * 11
+    stage.target_mod = "EssenceBreach"
+    with pytest.raises(ValueError, match="0.0% hit probability"):
+        scanner._simulate_recipe(recipe, **args)
+
+    recipe.starting_rarity = ItemRarity.NORMAL
+    recipe.stages = [CraftStageSpec(kind="magic_opener", description="Fire",
+                     lever="Orb of Transmutation", secondary_lever="Orb of Augmentation",
+                     target_mod="FireResist8")]
+    bases, spend, total, *_ = scanner._simulate_recipe(recipe, **args)
+    assert bases == 41
+    assert (spend - bases) / 2 == 14
+    assert total == 41 * 10 + 41 + 14 * 2

@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+from poe2brain.knowledge.regex import _render_roll_endpoints
 from poe2brain.knowledge.tablet import (
     ALL_TABLET_SLUGS,
     POE2_MAP_DEVICE_MAX_TABLET_SLOTS,
@@ -21,7 +22,6 @@ from poe2brain.knowledge.tablet import (
     resolve_tablet_slug,
     run_tablet_tool,
 )
-from poe2brain.knowledge.waystone_regex import _render_roll_endpoints
 
 BREACH_RARE_JACKPOT_CLIPBOARD = """Item Class: Tablet
 Rarity: Rare
@@ -138,7 +138,7 @@ def test_inspect_all_8_tablets_sqlite_pools_exclude_corrupted_and_sum_to_100() -
     for slug in ALL_TABLET_SLUGS:
         report = inspect_tablet(slug)
         assert report.base_group_slug == slug
-        assert report.item_class == "TowerAugmentation"
+        assert report.item_class == "Tablet"
         assert report.max_prefixes == 2
         assert report.max_suffixes == 2
         assert report.default_uses == 10
@@ -336,7 +336,7 @@ def test_plan_tablets_slots_clamping_zh_goals_budgets_and_avoid() -> None:
     zh_plan = plan_tablets("祭坛", slots=2, budget="juice")
     assert zh_plan.goal == "ritual"
     assert zh_plan.slots[0].target_rarity == "Rare (2P+2S)"
-    assert any("Sacred Bloom" in n for n in zh_plan.atlas_synergy_notes)
+    assert any("Conquerors of Wraeclast" in n for n in zh_plan.atlas_synergy_notes)
 
     starter_p = plan_tablets("currency", slots=3, budget="starter")
     juice_p = plan_tablets("currency", slots=3, budget="juice")
@@ -510,12 +510,12 @@ Item Level: 79
         tablets=["breach"],
         want=["Wombgifts", "Hiveblood", "Pack Size"],
         avoid=["Gold", "Rogue Exiles"],
-        max_chars=30,
+        max_chars=24,
     )
     assert rep_over.want_regex.within_client_limit is True
     assert rep_over.avoid_regex is not None and rep_over.avoid_regex.within_client_limit is True
     assert rep_over.combined_regex is None
-    assert rep_over.char_length > 30
+    assert rep_over.char_length > 24
     assert rep_over.within_client_limit is False
 
     db_copy = tmp_path / "copy_gamedata.sqlite"

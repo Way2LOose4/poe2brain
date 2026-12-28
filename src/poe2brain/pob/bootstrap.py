@@ -37,6 +37,7 @@ from pathlib import Path
 import httpx
 
 from poe2brain import __version__
+from poe2brain._subprocess import windows_no_window_kwargs
 from poe2brain.config import (
     CN_REPO_URL,
     LUAJIT_COMMIT,
@@ -53,51 +54,199 @@ from poe2brain.config import (
     get_saved_pob2_app_dir,
     set_saved_pob2_app_dir,
 )
-from poe2brain.setup_tools import CN_GITHUB_MIRRORS
+from poe2brain.setup.updater import CN_GITHUB_MIRRORS
 
 POB2_UPSTREAM_REPO = "https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2"
 POB2_UPSTREAM_GIT = f"{POB2_UPSTREAM_REPO}.git"
 BOOTSTRAP_SCRIPT_PATH: Path = REPO_ROOT / "scripts" / "bootstrap_pob2.sh"
 POB2_ENGINE_BUNDLE_ASSET = "pob2-engine.zip"
+POB2_COMMIT_MARKER_FILENAME = ".pob2_commit"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 503})
 _DEFAULT_MAX_RETRY_AFTER: float = 10.0
+
+_SLIM_TOP_DIRS: frozenset[str] = frozenset({".git", ".github", "spec", "docs", "tests", "Assets"})
+_SLIM_TOP_FILES: frozenset[str] = frozenset({"runtime-win32.zip"})
+_SLIM_SRC_SUBDIRS: frozenset[str] = frozenset({"Assets", "Export"})
+_SLIM_MEDIA_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".bmp",
+        ".ico",
+        ".webp",
+        ".dds",
+        ".tga",
+        ".svg",
+        ".psd",
+        ".xcf",
+        ".ttf",
+        ".otf",
+        ".woff",
+        ".woff2",
+    }
+)
+_SLIM_COMPOUND_SUFFIXES: tuple[str, ...] = (".dds.zst",)
 
 
 def expected_pob2_ref() -> str:
     return os.environ.get("POE2BRAIN_POB2_REF", POB2_PINNED_COMMIT).strip() or POB2_PINNED_COMMIT
 
 
-def read_pob2_manifest_commit(paths: Pob2RuntimePaths | None = None) -> str | None:
-    target = paths if paths is not None else get_pob2_paths()
-    manifest_path = target.root_dir / "manifest.json"
-    if not manifest_path.is_file():
+def _read_git_head_commit(repo_dir: Path) -> str | None:
+    """Resolve the checked-out commit SHA from `.git/HEAD` without invoking `git`."""
+    git_dir = repo_dir / ".git"
+    if git_dir.is_file():
+        try:
+            ptr = git_dir.read_text(encoding="utf-8", errors="ignore").strip()
+            if ptr.lower().startswith("gitdir:"):
+                rel = ptr.split(":", 1)[1].strip()
+                git_dir = (repo_dir / rel).resolve()
+        except OSError:
+            return None
+    head_path = git_dir / "HEAD"
+    if not head_path.is_file():
         return None
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        head_raw = head_path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not head_raw:
+        return None
+    if head_raw.startswith("ref:"):
+        ref_name = head_raw.split(":", 1)[1].strip()
+        ref_file = git_dir / ref_name
+        if ref_file.is_file():
+            try:
+                sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if sha:
+                    return sha
+            except OSError:
+                pass
+        packed = git_dir / "packed-refs"
+        if packed.is_file():
+            try:
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or s.startswith("^"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 2 and parts[1] == ref_name:
+                        return parts[0]
+            except OSError:
+                pass
+        return None
+    return head_raw
+
+
+def _read_commit_marker(marker_path: Path) -> str | None:
+    """Read a verified PoB2 commit SHA from a `.pob2_commit` JSON or plain-text marker."""
+    if not marker_path.is_file():
+        return None
+    try:
+        raw = marker_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            val = str(
+                data.get("pob2_commit", data.get("commit") or data.get("pob2_ref")) or ""
+            ).strip()
+            return val or None
+        return None
+    first_line = raw.splitlines()[0].strip()
+    return first_line or None
+
+
+def _write_commit_marker(repo_dir: Path, commit: str, *, slim: bool = True) -> Path:
+    marker_path = repo_dir / POB2_COMMIT_MARKER_FILENAME
+    payload = {"pob2_commit": commit.strip(), "slim": bool(slim)}
+    marker_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return marker_path
+
+
+def _read_json_commit(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
-    raw = str(data.get("pob2_commit") or data.get("pob2_ref") or "").strip()
+    # Legacy manifests only have pob2_ref. An explicit null means the revision is unknown.
+    raw = str(data.get("pob2_commit", data.get("pob2_ref")) or "").strip()
     return raw or None
 
 
-def is_pob2_commit_current(paths: Pob2RuntimePaths | None = None) -> bool | None:
-    actual = read_pob2_manifest_commit(paths)
+def _read_tree_commit(root: Path) -> str | None:
+    """Read only revision metadata belonging to this PoB2 tree."""
+    return (
+        _read_commit_marker(root / POB2_COMMIT_MARKER_FILENAME)
+        or _read_json_commit(root / "poe2brain_engine_manifest.json")
+        or _read_git_head_commit(root)
+    )
+
+
+def read_pob2_manifest_commit(paths: Pob2RuntimePaths | None = None) -> str | None:
+    target = paths if paths is not None else get_pob2_paths()
+    # The tree is swapped before the outer manifest is written.
+    return (
+        _read_tree_commit(target.repo_dir)
+        or _read_json_commit(target.root_dir / "manifest.json")
+        or _read_commit_marker(target.root_dir / POB2_COMMIT_MARKER_FILENAME)
+    )
+
+
+def is_pob2_slim(paths: Pob2RuntimePaths | None = None) -> bool:
+    """Return True when the cached PoB2 tree is a stripped slim installation."""
+    target = paths if paths is not None else get_pob2_paths()
+    if (target.repo_dir / ".git").exists():
+        return False
+    marker = target.repo_dir / POB2_COMMIT_MARKER_FILENAME
+    if marker.is_file():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True  # Legacy plain-text slim marker.
+        return not isinstance(data, dict) or data.get("slim") is not False
+    manifest_path = target.root_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("slim") is True:
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _commit_matches_ref(actual: str | None, ref: str) -> bool | None:
     if not actual:
         return None
-    expected = expected_pob2_ref().lower()
+    expected = ref.lower()
     actual_low = actual.lower()
     return actual_low.startswith(expected) or expected.startswith(actual_low)
+
+
+def is_pob2_commit_current(paths: Pob2RuntimePaths | None = None) -> bool | None:
+    return _commit_matches_ref(read_pob2_manifest_commit(paths), expected_pob2_ref())
 
 
 def _expected_tree_folder(patch: str = POE2_PATCH) -> str:
     parts = [p for p in patch.strip().split(".") if p.isdigit()]
     if len(parts) >= 2:
         return f"{parts[0]}_{parts[1]}"
-    return "0_5"
+    return "1_0"
 
 
 _OWN_GH_RELEASE_RE = f"{REPO_URL}/releases/download/"
@@ -248,7 +397,7 @@ def _fetch_sibling_sha256(
                         break
                 text = b"".join(chunks)[:8192].decode("utf-8", errors="ignore")
                 return _parse_sha256_text(text, expected_filename=expected_name)
-        except Exception:
+        except (httpx.HTTPError, OSError, ValueError):
             return None
     return None
 
@@ -582,9 +731,7 @@ def _swap_dir_atomically(staged_dir: Path, dest_dir: Path) -> None:
     backup_holder: Path | None = None
     backup_dir: Path | None = None
     if dest_dir.exists() or dest_dir.is_symlink():
-        backup_holder = Path(
-            tempfile.mkdtemp(prefix=f".{dest_dir.name}.bak.", dir=dest_dir.parent)
-        )
+        backup_holder = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.bak.", dir=dest_dir.parent))
         backup_dir = backup_holder / dest_dir.name
         try:
             dest_dir.rename(backup_dir)
@@ -635,9 +782,7 @@ def _extract_and_validate_pob2_zip(
     _safe_extract_zip(zip_path, extract_root)
     top_dirs = [p for p in extract_root.iterdir() if p.is_dir()]
     if not top_dirs:
-        raise RuntimeError(
-            f"Downloaded PoB2 archive from {used_url} contained no root directory"
-        )
+        raise RuntimeError(f"Downloaded PoB2 archive from {used_url} contained no root directory")
     src_root = top_dirs[0]
     if not (src_root / "src" / "HeadlessWrapper.lua").is_file():
         raise RuntimeError(
@@ -737,6 +882,8 @@ def _download_pob2_archive(
 
         extract_root = td_path / "extracted"
         src_root = _extract_and_validate_pob2_zip(zip_path, extract_root, used_url)
+        # GitHub source archives lack both Git metadata and an engine manifest.
+        _write_commit_marker(src_root, ref, slim=False)
         _swap_dir_atomically(src_root, dest_repo_dir)
     return used_url
 
@@ -752,7 +899,15 @@ def _smoke_test_windows_runtime(paths: Pob2RuntimePaths) -> bool:
         if paths.luajit_bin.is_file()
         else [sys.executable, "-m", "poe2brain.pob.win_luajit", "-e", _SMOKE_LUA]
     )
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        **windows_no_window_kwargs(),
+    )
     return proc.returncode == 0
 
 
@@ -768,6 +923,7 @@ def _smoke_test_posix_runtime(paths: Pob2RuntimePaths) -> bool:
         text=True,
         timeout=30,
         check=False,
+        **windows_no_window_kwargs(),
     )
     return proc.returncode == 0
 
@@ -780,39 +936,47 @@ def _bootstrap_windows(
     mirror: str | None = None,
     pob2_app_dir: Path | None = None,
 ) -> Pob2RuntimePaths:
-    paths.root_dir.mkdir(parents=True, exist_ok=True)
-    paths.bin_dir.mkdir(parents=True, exist_ok=True)
-    drift = is_pob2_commit_current(paths) is False
-
-    if not force and not drift and _smoke_test_windows_runtime(paths):
+    ref = expected_pob2_ref()
+    installed_commit = read_pob2_manifest_commit(paths)
+    override = bool(os.environ.get("POE2BRAIN_POB2_REF", "").strip())
+    match = _commit_matches_ref(installed_commit, ref)
+    drift = match is False or (override and match is None)
+    manifest_commit = _read_json_commit(paths.root_dir / "manifest.json")
+    # A checkout or a slim tree can identify its revision without an outer manifest.
+    if not force and not drift and paths.is_ready and manifest_commit in (None, installed_commit):
         return paths
 
-    ref = expected_pob2_ref()
-    source_note = "github_archive"
-
+    paths.bin_dir.mkdir(parents=True, exist_ok=True)
+    source_note = "cached"
     if force or drift or not _is_valid_windows_pob2_tree(paths.repo_dir):
         try:
             from poe2brain.pob.daemon import stop_background_daemon
 
             stop_background_daemon()
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             pass
-        reused = False
-        if not force:
-            for cand in _windows_existing_pob2_candidates(explicit_app_dir=pob2_app_dir):
-                if _is_valid_windows_pob2_tree(cand, require_patch_tree=True):
-                    with tempfile.TemporaryDirectory(
-                        prefix=f".{paths.repo_dir.name}.stage.",
-                        dir=paths.root_dir,
-                    ) as td:
-                        staged = Path(td) / paths.repo_dir.name
-                        shutil.copytree(cand, staged)
-                        _swap_dir_atomically(staged, paths.repo_dir)
-                    source_note = f"local_pob2:{cand}"
-                    reused = True
-                    break
-        if not reused:
+        candidates = (
+            [] if force else _windows_existing_pob2_candidates(explicit_app_dir=pob2_app_dir)
+        )
+        for cand in candidates:
+            if not _is_valid_windows_pob2_tree(cand, require_patch_tree=True):
+                continue
+            cand_commit = _read_tree_commit(cand)
+            if (drift or override) and not _commit_matches_ref(cand_commit, ref):
+                continue
+            with tempfile.TemporaryDirectory(
+                prefix=f".{paths.repo_dir.name}.stage.",
+                dir=paths.root_dir,
+            ) as td:
+                staged = Path(td) / paths.repo_dir.name
+                shutil.copytree(cand, staged)
+                _swap_dir_atomically(staged, paths.repo_dir)
+            installed_commit = cand_commit
+            source_note = f"local_pob2:{cand}"
+            break
+        else:
             used_url = _download_pob2_archive(paths.repo_dir, ref, cn=cn, mirror=mirror)
+            installed_commit = ref
             source_note = f"archive:{used_url}"
 
     for dll_name in ("lua51.dll", "lua-utf8.dll", "zlib1.dll"):
@@ -832,7 +996,7 @@ def _bootstrap_windows(
         "luajit_host": "win_luajit_ctypes_lua51_dll",
         "pob2_upstream": POB2_UPSTREAM_GIT,
         "pob2_license": "MIT",
-        "pob2_commit": ref,
+        "pob2_commit": installed_commit,
         "pob2_ref": ref,
         "source": source_note,
         "pob2_repo_dir": str(paths.repo_dir),
@@ -890,6 +1054,7 @@ def _bootstrap_posix_python(
                 env=env,
                 check=True,
                 timeout=timeout,
+                **windows_no_window_kwargs(),
             )
             shutil.copy2(lj_src / "luajit", paths.luajit_bin)
             os.chmod(paths.luajit_bin, 0o755)
@@ -914,6 +1079,7 @@ def _bootstrap_posix_python(
                 env=env,
                 check=True,
                 timeout=timeout,
+                **windows_no_window_kwargs(),
             )
 
     ref = expected_pob2_ref()
@@ -923,7 +1089,7 @@ def _bootstrap_posix_python(
             from poe2brain.pob.daemon import stop_background_daemon
 
             stop_background_daemon()
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             pass
         _download_pob2_archive(paths.repo_dir, ref, cn=cn, mirror=mirror)
 
@@ -958,6 +1124,175 @@ def _bootstrap_posix_python(
     return paths
 
 
+def _dir_usage(path: Path) -> tuple[int, int]:
+    """Return `(file_count, total_bytes)` under `path`."""
+    files = 0
+    total_bytes = 0
+    for root, _dirs, filenames in os.walk(path, followlinks=False):
+        root_p = Path(root)
+        for fn in filenames:
+            fp = root_p / fn
+            try:
+                if not fp.is_symlink():
+                    total_bytes += fp.stat().st_size
+                files += 1
+            except OSError:
+                continue
+    return files, total_bytes
+
+
+def slim_pob2_tree(repo_dir: Path, *, commit: str | None = None) -> dict[str, int]:
+    """Strip `.git` history and GUI-only image/font assets from a cached PoB2 tree.
+
+    Preserves all Lua engine scripts, `src/HeadlessWrapper.lua`, `src/TreeData/*/tree.lua`,
+    `src/TreeData/*/tree.json`, `src/Data/*`, `runtime/lua/*`, and native DLL/SO binaries,
+    and writes a compact `.pob2_commit` marker when a commit SHA is known.
+    """
+    if not (repo_dir / "src" / "HeadlessWrapper.lua").is_file():
+        raise RuntimeError(f"Refusing to slim {repo_dir}: missing src/HeadlessWrapper.lua")
+
+    resolved_commit = (
+        (commit.strip() if isinstance(commit, str) and commit.strip() else None)
+        or _read_git_head_commit(repo_dir)
+        or _read_commit_marker(repo_dir / POB2_COMMIT_MARKER_FILENAME)
+        or _read_json_commit(repo_dir / "poe2brain_engine_manifest.json")
+        or _read_json_commit(repo_dir.parent / "manifest.json")
+    )
+
+    dirs_removed = 0
+    files_removed = 0
+    bytes_freed = 0
+
+    def _remove_dir(target: Path) -> None:
+        nonlocal dirs_removed, files_removed, bytes_freed
+        if not target.exists() or target.is_symlink():
+            return
+        if not target.is_dir():
+            return
+        f_cnt, b_cnt = _dir_usage(target)
+        shutil.rmtree(target)
+        dirs_removed += 1
+        files_removed += f_cnt
+        bytes_freed += b_cnt
+
+    def _remove_file(target: Path) -> None:
+        nonlocal files_removed, bytes_freed
+        if not target.is_file() or target.is_symlink():
+            return
+        try:
+            size = target.stat().st_size
+        except OSError:
+            size = 0
+        target.unlink(missing_ok=True)
+        files_removed += 1
+        bytes_freed += size
+
+    for top_dir in sorted(_SLIM_TOP_DIRS):
+        _remove_dir(repo_dir / top_dir)
+    for top_file in sorted(_SLIM_TOP_FILES):
+        _remove_file(repo_dir / top_file)
+
+    src_dir = repo_dir / "src"
+    for sub in sorted(_SLIM_SRC_SUBDIRS):
+        _remove_dir(src_dir / sub)
+
+    tree_data_dir = src_dir / "TreeData"
+    if tree_data_dir.is_dir():
+        for version_dir in sorted(tree_data_dir.iterdir()):
+            if not version_dir.is_dir() or version_dir.is_symlink():
+                continue
+            for child in sorted(version_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    if child.name.lower().startswith("assets"):
+                        _remove_dir(child)
+
+    for root, dirs, filenames in os.walk(repo_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        root_p = Path(root)
+        for fn in filenames:
+            low = fn.lower()
+            if any(low.endswith(sfx) for sfx in _SLIM_COMPOUND_SUFFIXES) or (
+                Path(low).suffix in _SLIM_MEDIA_SUFFIXES
+            ):
+                _remove_file(root_p / fn)
+
+    if resolved_commit:
+        _write_commit_marker(repo_dir, resolved_commit, slim=True)
+
+    return {
+        "dirs_removed": dirs_removed,
+        "files_removed": files_removed,
+        "bytes_freed": bytes_freed,
+    }
+
+
+def _verify_headless_pob2_smoke(paths: Pob2RuntimePaths) -> bool:
+    if not paths.is_ready or not (paths.src_dir / "HeadlessWrapper.lua").is_file():
+        return False
+    if os.name == "nt":
+        return _smoke_test_windows_runtime(paths)
+    return _smoke_test_posix_runtime(paths)
+
+
+def _apply_slim_after_verify(paths: Pob2RuntimePaths) -> dict[str, int]:
+    if not _verify_headless_pob2_smoke(paths):
+        raise RuntimeError(
+            f"Headless PoB2 runtime smoke test failed before --slim strip at {paths.root_dir}"
+        )
+    repo_resolved = paths.repo_dir.resolve()
+    root_resolved = paths.root_dir.resolve()
+    if repo_resolved != root_resolved and root_resolved not in repo_resolved.parents:
+        raise RuntimeError(f"Refusing to slim PoB2 repo outside cache root: {paths.repo_dir}")
+    commit_sha = read_pob2_manifest_commit(paths)
+    stats = slim_pob2_tree(paths.repo_dir, commit=commit_sha)
+    if not _verify_headless_pob2_smoke(paths):
+        raise RuntimeError(
+            f"Headless PoB2 runtime smoke test failed after --slim strip at {paths.root_dir}"
+        )
+    manifest_path = paths.root_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        if isinstance(manifest, dict):
+            manifest.setdefault("pob2_commit", commit_sha)
+            manifest["slim"] = True
+            manifest["slim_bytes_freed"] = int(stats["bytes_freed"])
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return stats
+
+
+def _repair_legacy_tree(src_dir: Path, *, cn: bool, mirror: str | None) -> None:
+    """Restore v0.25.0 tree files when PoB2 #2725 put the 1.0 tree under 0_5."""
+    tree = src_dir / "TreeData" / "0_5"
+    lua = tree / "tree.lua"
+    if not lua.is_file():
+        return
+    content = lua.read_bytes()
+    if b"Master at Arms" not in content or b"Gore Spike" in content:
+        return
+
+    ref = "9a094f80853e72e5ca4a71530363dd5ea478dcb0"
+    base = f"https://raw.githubusercontent.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/{ref}"
+    checksums = {
+        "tree.json": "90b866d0f76aff2c215da0384eb8c46f7cc2fd37c3663fea1e8b161c167a2a35",
+        "tree.lua": "59d7176895454322b0e3f8f7616425a09f787f1eb7da8e885c6cb0063165d89a",
+    }
+    with tempfile.TemporaryDirectory(dir=tree) as stage:
+        for name, digest in checksums.items():
+            _download_with_mirror_fallback(
+                f"{base}/src/TreeData/0_5/{name}",
+                Path(stage) / name,
+                cn=cn,
+                mirror=mirror,
+                expected_sha256=digest,
+            )
+        # Replace the Lua marker last so interrupted repairs remain detectable.
+        for name in checksums:
+            (Path(stage) / name).replace(tree / name)
+
+
 def bootstrap_pob2_runtime(
     *,
     pob2_dir: Path | None = None,
@@ -966,23 +1301,21 @@ def bootstrap_pob2_runtime(
     timeout: float = 240.0,
     cn: bool | None = None,
     mirror: str | None = None,
+    slim: bool = False,
 ) -> Pob2RuntimePaths:
     """Provision the headless PathOfBuilding-PoE2 runtime on Windows, macOS, or Linux."""
     if pob2_app_dir is not None:
         set_saved_pob2_app_dir(pob2_app_dir)
     eff_cn = (get_game_realm() == GameRealm.CN) if cn is None else bool(cn)
     paths = get_pob2_paths(pob2_dir)
-    commit_match = is_pob2_commit_current(paths)
-    if not force and paths.is_ready and commit_match is not False:
-        return paths
-
+    use_mirror = eff_cn or bool(mirror or os.environ.get("POE2BRAIN_GITHUB_MIRROR", "").strip())
     if os.name == "nt":
-        return _bootstrap_windows(
+        refreshed = _bootstrap_windows(
             paths, force=force, cn=eff_cn, mirror=mirror, pob2_app_dir=pob2_app_dir
         )
-
-    use_mirror = eff_cn or bool(mirror or os.environ.get("POE2BRAIN_GITHUB_MIRROR", "").strip())
-    if BOOTSTRAP_SCRIPT_PATH.is_file() and not use_mirror:
+    elif not force and paths.is_ready and is_pob2_commit_current(paths) is not False:
+        refreshed = paths
+    elif BOOTSTRAP_SCRIPT_PATH.is_file() and not use_mirror:
         env = os.environ.copy()
         env["POE2BRAIN_POB2_DIR"] = str(paths.root_dir)
         env["POE2BRAIN_POB2_REF"] = expected_pob2_ref()
@@ -998,11 +1331,17 @@ def bootstrap_pob2_runtime(
             text=True,
             timeout=timeout,
             check=False,
+            **windows_no_window_kwargs(),
         )
         refreshed = get_pob2_paths(pob2_dir)
         if proc.returncode != 0 or not refreshed.is_ready:
             detail = (proc.stderr or proc.stdout or "").strip()[-800:]
             raise RuntimeError(f"bootstrap_pob2.sh failed (rc={proc.returncode}): {detail}")
-        return refreshed
-
-    return _bootstrap_posix_python(paths, force=force, timeout=timeout, cn=eff_cn, mirror=mirror)
+    else:
+        refreshed = _bootstrap_posix_python(
+            paths, force=force, timeout=timeout, cn=eff_cn, mirror=mirror
+        )
+    _repair_legacy_tree(refreshed.src_dir, cn=eff_cn, mirror=mirror)
+    if slim:
+        _apply_slim_after_verify(refreshed)
+    return refreshed
